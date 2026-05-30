@@ -70,6 +70,22 @@
       "DECISIONS.md",
       "ARCHITECTURE.md"
     ],
-    "narrowScopeRulesPath": "agent-tools/NARROW_SCOPE_RULES.md"
+    "narrowScopeRulesPath": "agent-tools/NARROW_SCOPE_RULES.md",
+    "memoryPath": ".grok-memory/project-memory.json",
+    "agentSelfEditing": {
+      "_comment": "DISABLED BY DEFAULT (recommended trust model). Enable ONLY after careful review of allowedFiles. This powers safe self-improvement of the MCP itself.",
+      "enabled": false,
+      "allowedFiles": [
+        "src/projectOrchestrationTools.ts",
+        "src/config.ts",
+        "src/fileTools.ts",
+        "docs/agent-core-editing-problem.md"
+      ],
+      "maxEdits": 5,
+      "maxExplorationTurns": 8,
+      "requirePlanFirst": true,
+      "autoStopOnRepetition": true
+    }
   }
-}
+
+  "_note_for_self_editing": "When agentSelfEditing.enabled=true, the 10 new orchestration tools (memory + blast radius) + the safe edit primitives become far more powerful for long-running ambitious work (e.g. full 1:1 PAN-OS GUI parity without demo data). Use create_narrow_agent_prompt on every sub-task."

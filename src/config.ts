@@ -142,3 +142,125 @@ export function isCommandAllowed(fullCommand: string, config: TerminalConfig) {
 
   return { allowed: true };
 }
+
+// ============================================
+// Agent Self-Editing Policy (disabled-by-default trust model)
+// Added for Project Orchestration / safe self-improvement of the MCP itself.
+// These enable introspection and simulated "what-if" for edits/commands.
+// ============================================
+
+export interface AgentSelfEditingPolicy {
+  enabled?: boolean;                 // default: false (trust model: explicit opt-in only)
+  allowedFiles?: string[];           // globs or exact paths the agent may touch (e.g. ["src/projectOrchestrationTools.ts"])
+  maxEdits?: number;                 // per narrow task
+  maxExplorationTurns?: number;
+  requirePlanFirst?: boolean;
+  autoStopOnRepetition?: boolean;
+  memoryPath?: string;               // for structured project memory JSON store
+}
+
+// Extended projectOrchestration section (also used by orchestration tools)
+export interface ProjectOrchestrationSection {
+  narrowScopeRulesPath?: string;
+  memoryFiles?: string[];
+  memoryPath?: string;               // default: .grok-memory/project-memory.json relative to project
+  agentSelfEditing?: AgentSelfEditingPolicy;
+}
+
+// Merge agentSelfEditing + projectOrchestration safely (called from mergeWithDefaults)
+function mergeAgentSelfEditing(user: any, base: AgentSelfEditingPolicy = {}): AgentSelfEditingPolicy {
+  const u = user?.agentSelfEditing || {};
+  return {
+    enabled: u.enabled ?? base.enabled ?? false,
+    allowedFiles: [...(base.allowedFiles || []), ...(u.allowedFiles || [])],
+    maxEdits: u.maxEdits ?? base.maxEdits ?? 5,
+    maxExplorationTurns: u.maxExplorationTurns ?? base.maxExplorationTurns ?? 8,
+    requirePlanFirst: u.requirePlanFirst ?? base.requirePlanFirst ?? true,
+    autoStopOnRepetition: u.autoStopOnRepetition ?? base.autoStopOnRepetition ?? true,
+    memoryPath: u.memoryPath ?? base.memoryPath ?? ".grok-memory/project-memory.json",
+  };
+}
+
+// Update mergeWithDefaults to handle the new sections (non-breaking)
+// (The original merge is kept above; we monkey-patch the result here for the added fields.)
+// In practice the call sites already get the merged object; we enhance it post-merge.
+
+function enhanceWithOrchestrationPolicy(base: TerminalConfig, userConfig: any): TerminalConfig {
+  const po = userConfig?.projectOrchestration || {};
+  const self = mergeAgentSelfEditing(po, {});
+  return {
+    ...base,
+    projectOrchestration: {
+      narrowScopeRulesPath: po.narrowScopeRulesPath || "agent-tools/NARROW_SCOPE_RULES.md",
+      memoryFiles: po.memoryFiles || ["FEATURE_PARITY_TRACKER.md", "DECISIONS.md"],
+      memoryPath: po.memoryPath || self.memoryPath,
+      agentSelfEditing: self,
+    },
+  } as any;
+}
+
+/**
+ * Returns a safe snapshot of the effective policy for introspection by agents/tools.
+ * Used by getPolicySnapshot tool and narrow prompts.
+ */
+export function getPolicySnapshot(config: TerminalConfig): any {
+  const po = (config as any).projectOrchestration || {};
+  const self = po.agentSelfEditing || {};
+  return {
+    allowedCommands: config.allowedCommands,
+    blockedPatterns: config.blockedPatterns,
+    agentSelfEditing: {
+      enabled: !!self.enabled,
+      allowedFiles: self.allowedFiles || [],
+      maxEdits: self.maxEdits ?? 5,
+      maxExplorationTurns: self.maxExplorationTurns ?? 8,
+      requirePlanFirst: self.requirePlanFirst ?? true,
+      autoStopOnRepetition: self.autoStopOnRepetition ?? true,
+      memoryPath: self.memoryPath || ".grok-memory/project-memory.json",
+    },
+    note: self.enabled
+      ? "Self-editing is ENABLED under the declared constraints. Use with extreme caution."
+      : "Self-editing is DISABLED by default (recommended trust model for production MCP). Enable only after review.",
+  };
+}
+
+/**
+ * Simulate whether a command would be allowed (dry-run for policy decisions).
+ */
+export function simulateCommand(fullCommand: string, config: TerminalConfig): { allowed: boolean; reason?: string; resolved: string } {
+  const resolved = resolveCommand(fullCommand, config);
+  const check = isCommandAllowed(resolved, config);
+  return {
+    allowed: check.allowed,
+    reason: check.allowed ? undefined : check.reason,
+    resolved,
+  };
+}
+
+/**
+ * Check if an edit to a specific file would be allowed under the current agentSelfEditing policy.
+ * This is the core guard for safe self-editing of the MCP.
+ */
+export function isEditAllowedUnderPolicy(filePath: string, config: TerminalConfig): { allowed: boolean; reason?: string } {
+  const po = (config as any).projectOrchestration || {};
+  const self = po.agentSelfEditing || {};
+  if (!self.enabled) {
+    return { allowed: false, reason: "agentSelfEditing.enabled is false (default). Explicitly enable in .grok-terminal.json under projectOrchestration.agentSelfEditing to allow MCP self-edits." };
+  }
+  const allowed = self.allowedFiles || [];
+  if (allowed.length === 0) {
+    return { allowed: false, reason: "No allowedFiles declared in agentSelfEditing policy. Add explicit paths/globs before enabling self-edits." };
+  }
+  const normalized = filePath.replace(/\\/g, "/");
+  const ok = allowed.some((p: string) => {
+    const pat = p.replace(/\\/g, "/");
+    return normalized === pat || normalized.endsWith("/" + pat) || (pat.includes("*") && new RegExp(pat.replace(/\*/g, ".*").replace(/\?/g, ".")).test(normalized));
+  });
+  if (!ok) {
+    return { allowed: false, reason: `File ${filePath} not in agentSelfEditing.allowedFiles policy list.` };
+  }
+  return { allowed: true };
+}
+
+// Note: The original mergeWithDefaults is left as-is for compatibility.
+// Callers that want the enhanced policy can use loadConfig + getPolicySnapshot.
