@@ -1,1 +1,1 @@
-PUT_DOCS_HERE
+/** the docs content */
