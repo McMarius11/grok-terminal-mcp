@@ -61,5 +61,15 @@
   "_advanced": {
     "_comment": "Only enable allowRemoteMcpConnections if you want the AI to be able to connect to other MCP servers at runtime.",
     "allowRemoteMcpConnections": false
+  },
+
+  "_comment_project_orchestration": "Optional but highly recommended for large/ambitious projects. Enables the 4 Project Orchestration tools (narrow scope, file outlines, symbol search, next-task suggestions).",
+  "projectOrchestration": {
+    "memoryFiles": [
+      "FEATURE_PARITY_TRACKER.md",
+      "DECISIONS.md",
+      "ARCHITECTURE.md"
+    ],
+    "narrowScopeRulesPath": "agent-tools/NARROW_SCOPE_RULES.md"
   }
 }
