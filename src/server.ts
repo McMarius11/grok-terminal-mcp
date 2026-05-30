@@ -85,6 +85,8 @@ import {
   callTool as callRemoteTool,
 } from "./mcpManager.js";
 
+import { registerProjectOrchestrationTools } from "./projectOrchestrationTools.js";
+
 import fs from "fs";
 import path from "path";
 
@@ -1445,6 +1447,8 @@ server.tool(
     }
   }
 );
+
+registerProjectOrchestrationTools(server, currentConfig);
 
 // ============================================
 // Bun + Blockbench dev workflow tools (the reason this fork/extension exists)

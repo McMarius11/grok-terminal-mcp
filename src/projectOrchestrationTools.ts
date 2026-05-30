@@ -107,19 +107,20 @@ export function registerProjectOrchestrationTools(server: any, config: ExtendedT
   // ============================================
   server.registerTool(
     "create_narrow_agent_prompt",
-    "Converts a high-level or vague task into a narrow, high-success-rate prompt. Dramatically reduces sub-agent 'doom loops' on large projects by enforcing proven narrow-scope discipline.",
     {
-      highLevelTask: z.string().describe("The broad or vague task the agent should work on"),
-      targetFile: z.string().optional().describe("The single primary file that should be modified (strongly recommended for best results)"),
-      additionalConstraints: z.string().optional().describe("Any extra rules or context specific to this task"),
+      description: "Converts a high-level or vague task into a narrow, high-success-rate prompt. Dramatically reduces sub-agent 'doom loops' on large projects by enforcing proven narrow-scope discipline.",
+      inputSchema: {
+        highLevelTask: z.string().describe("The broad or vague task the agent should work on"),
+        targetFile: z.string().optional().describe("The single primary file that should be modified (strongly recommended for best results)"),
+        additionalConstraints: z.string().optional().describe("Any extra rules or context specific to this task"),
+      },
     },
-    async (args) => {
+    async (args: { highLevelTask: string; targetFile?: string; additionalConstraints?: string }) => {
       const { highLevelTask, targetFile, additionalConstraints } = args;
 
-      // Try to load project-specific narrow scope rules (config-driven or convention-based)
       const rulesPath = config.projectOrchestration?.narrowScopeRulesPath || "agent-tools/NARROW_SCOPE_RULES.md";
 
-      let rulesContent = 
+      let rulesContent =
         "Follow the principle of extreme narrow scope.\n" +
         "- Focus on ONE primary file when possible.\n" +
         "- Perform targeted exploration (read/search) on only the allowed files before editing.\n" +
@@ -154,13 +155,12 @@ First action (mandatory): Perform targeted reads and searches **only** on files 
 
 Stay extremely narrow. Boring and precise prompts win on large projects.`;
 
-      // Return the prompt in multiple convenient forms
       return {
         content: [{
           type: "text",
           text: JSON.stringify({
-            prompt,                                    // Main field
-            prompt_for_copy: prompt,                   // Explicit field for easy copy-paste
+            prompt,
+            prompt_for_copy: prompt,
             _note: "Copy the value of 'prompt' or 'prompt_for_copy' when spawning a sub-agent."
           }, null, 2)
         }],
@@ -173,13 +173,15 @@ Stay extremely narrow. Boring and precise prompts win on large projects.`;
   // ============================================
   server.registerTool(
     "get_file_outline",
-    "Returns a clean, high-level structural outline of a source file (imports, exports, key functions, components, types). Extremely useful when working with large files.",
     {
-      path: z.string().describe("Path to the file (relative to project root)"),
+      description: "Returns a clean, high-level structural outline of a source file (imports, exports, key functions, components, types). Extremely useful when working with large files.",
+      inputSchema: {
+        path: z.string().describe("Path to the file (relative to project root)"),
+      },
     },
-    async ({ path }) => {
+    async (args: { path: string }) => {
+      const { path } = args;
       try {
-        // Fixed: readTextFile returns string directly (not {content})
         const content = await readTextFile(path);
         const lines = (content || "").split("\n");
         const outline: string[] = [];
@@ -187,10 +189,6 @@ Stay extremely narrow. Boring and precise prompts win on large projects.`;
         for (let i = 0; i < Math.min(lines.length, 400); i++) {
           const line = lines[i].trim();
 
-          // Improved heuristics (better fidelity + coverage for modern TS/JS/React):
-          // - top level decls + exports
-          // - arrow functions (common for components/utils)
-          // - rough React component detection (capitalized identifiers in const/func positions)
           const isSymbol =
             /^\s*(export\s+)?(default\s+)?(async\s+)?(function|class|interface|type|enum)\s/.test(line) ||
             /^\s*(export\s+)?(const|let|var)\s+[A-Za-z_$]/.test(line) ||
@@ -221,18 +219,17 @@ Stay extremely narrow. Boring and precise prompts win on large projects.`;
   // ============================================
   server.registerTool(
     "search_symbols",
-    "Symbol-aware search across the codebase (functions, components, types, classes, exports). Much more useful than raw grep when trying to understand architecture in large projects.",
     {
-      query: z.string().describe("Symbol name or pattern to search for"),
-      kind: z.enum(["function", "component", "type", "class", "export", "all"]).optional().describe("Filter results by symbol kind"),
-      path: z.string().optional().describe("Limit search to a subdirectory (relative to project root)"),
+      description: "Symbol-aware search across the codebase (functions, components, types, classes, exports). Much more useful than raw grep when trying to understand architecture in large projects.",
+      inputSchema: {
+        query: z.string().describe("Symbol name or pattern to search for"),
+        kind: z.enum(["function", "component", "type", "class", "export", "all"]).optional().describe("Filter results by symbol kind"),
+        path: z.string().optional().describe("Limit search to a subdirectory (relative to project root)"),
+      },
     },
-    async (args) => {
+    async (args: { query: string; kind?: string; path?: string }) => {
       const { query, kind = "all", path = "." } = args;
 
-      // Always search for the raw query (searchFiles uses simple includes).
-      // Post-filter client-side for kind to make the filter actually work (improved heuristic).
-      // This is more robust than trying to embed regex in a substring search.
       try {
         const results = await searchFiles(path, query);
 
@@ -251,7 +248,6 @@ Stay extremely narrow. Boring and precise prompts win on large projects.`;
           });
         }
 
-        // Limit output for practicality (AI context is precious)
         const limited = filtered.slice(0, 40);
 
         return {
@@ -264,8 +260,8 @@ Stay extremely narrow. Boring and precise prompts win on large projects.`;
               matches: limited,
               total: filtered.length,
               totalBeforeFilter: results.length,
-              note: limited.length < filtered.length 
-                ? "Results truncated for brevity. Use a more specific query or narrower path for more results." 
+              note: limited.length < filtered.length
+                ? "Results truncated for brevity. Use a more specific query or narrower path for more results."
                 : undefined,
             }, null, 2),
           }],
@@ -281,28 +277,27 @@ Stay extremely narrow. Boring and precise prompts win on large projects.`;
   // ============================================
   server.registerTool(
     "suggest_narrow_next_tasks",
-    "Suggests 3–5 narrow, high-value next tasks based on current project state (git changes, common tracking files, etc.). Helps maintain momentum without scope creep on large projects.",
     {
-      focusArea: z.string().optional().describe("Optional focus area (e.g. 'authentication', 'performance', 'wizard')"),
-      maxSuggestions: z.number().optional().default(5).describe("Maximum number of suggestions to return"),
+      description: "Suggests 3–5 narrow, high-value next tasks based on current project state (git changes, common tracking files, etc.). Helps maintain momentum without scope creep on large projects.",
+      inputSchema: {
+        focusArea: z.string().optional().describe("Optional focus area (e.g. 'authentication', 'performance', 'wizard')"),
+        maxSuggestions: z.number().optional().default(5).describe("Maximum number of suggestions to return"),
+      },
     },
-    async (args) => {
+    async (args: { focusArea?: string; maxSuggestions?: number }) => {
       const { focusArea, maxSuggestions = 5 } = args;
 
       const suggestions: string[] = [];
 
-      // Basic heuristics using existing tools (fixed: check exitCode for real success; consume config)
       try {
         const status = await executeCommand("git status --short -b", config, { cwd: ROOT, timeout: 10000 });
         if (status.exitCode === 0 && (status.stdout.includes("modified") || status.stdout.includes("new file"))) {
           suggestions.push("Review and clean up recent uncommitted changes (focus on one file at a time)");
         }
       } catch (err: any) {
-        // Non-fatal — we can still give generic suggestions
         logger.debug?.(`suggest_narrow_next_tasks: git status failed: ${err?.message}`);
       }
 
-      // Look for common tracking files (respect config if provided)
       const memoryFiles = config.projectOrchestration?.memoryFiles || ["FEATURE_PARITY_TRACKER.md"];
       for (const file of memoryFiles) {
         const content = await tryReadProjectFile(file);
@@ -312,7 +307,6 @@ Stay extremely narrow. Boring and precise prompts win on large projects.`;
         }
       }
 
-      // Generic safe suggestions
       suggestions.push("Add or improve tests for the most recently changed file");
       suggestions.push("Improve documentation / comments in one complex file");
       if (focusArea) {
