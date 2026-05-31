@@ -12,6 +12,7 @@ export interface TerminalConfig {
   defaultTimeoutMs: number;
   projectShortcuts: Record<string, string>;
   allowRemoteMcpConnections?: boolean;   // New: allow connecting to remote MCP servers
+  projectOrchestration?: ProjectOrchestrationSection;   // Populated by enhanceWithOrchestrationPolicy
   _loadedFrom?: string | null;
 }
 
@@ -96,7 +97,7 @@ export function loadConfig(
 }
 
 function mergeWithDefaults(userConfig: any, loadedFrom: string): TerminalConfig {
-  return {
+  const base: TerminalConfig = {
     ...DEFAULT_CONFIG,
     ...userConfig,
     allowedCommands: [...DEFAULT_CONFIG.allowedCommands, ...(userConfig.allowedCommands || [])],
@@ -106,6 +107,9 @@ function mergeWithDefaults(userConfig: any, loadedFrom: string): TerminalConfig 
       userConfig.allowRemoteMcpConnections ?? DEFAULT_CONFIG.allowRemoteMcpConnections,
     _loadedFrom: loadedFrom,
   };
+  // Wire the projectOrchestration / agentSelfEditing policy into the loaded config
+  // so the orchestration tools and policy introspection actually see user settings.
+  return enhanceWithOrchestrationPolicy(base, userConfig);
 }
 
 export function resolveCommand(input: string, config: TerminalConfig): string {
@@ -181,9 +185,9 @@ function mergeAgentSelfEditing(user: any, base: AgentSelfEditingPolicy = {}): Ag
   };
 }
 
-// Update mergeWithDefaults to handle the new sections (non-breaking)
-// (The original merge is kept above; we monkey-patch the result here for the added fields.)
-// In practice the call sites already get the merged object; we enhance it post-merge.
+// Applies the projectOrchestration / agentSelfEditing policy on top of a merged
+// base config. Called as the final step of mergeWithDefaults so loadConfig() always
+// returns a config with config.projectOrchestration populated.
 
 function enhanceWithOrchestrationPolicy(base: TerminalConfig, userConfig: any): TerminalConfig {
   const po = userConfig?.projectOrchestration || {};
@@ -196,7 +200,7 @@ function enhanceWithOrchestrationPolicy(base: TerminalConfig, userConfig: any): 
       memoryPath: po.memoryPath || self.memoryPath,
       agentSelfEditing: self,
     },
-  } as any;
+  };
 }
 
 /**
@@ -204,7 +208,7 @@ function enhanceWithOrchestrationPolicy(base: TerminalConfig, userConfig: any): 
  * Used by getPolicySnapshot tool and narrow prompts.
  */
 export function getPolicySnapshot(config: TerminalConfig): any {
-  const po = (config as any).projectOrchestration || {};
+  const po = config.projectOrchestration || {};
   const self = po.agentSelfEditing || {};
   return {
     allowedCommands: config.allowedCommands,
@@ -242,7 +246,7 @@ export function simulateCommand(fullCommand: string, config: TerminalConfig): { 
  * This is the core guard for safe self-editing of the MCP.
  */
 export function isEditAllowedUnderPolicy(filePath: string, config: TerminalConfig): { allowed: boolean; reason?: string } {
-  const po = (config as any).projectOrchestration || {};
+  const po = config.projectOrchestration || {};
   const self = po.agentSelfEditing || {};
   if (!self.enabled) {
     return { allowed: false, reason: "agentSelfEditing.enabled is false (default). Explicitly enable in .grok-terminal.json under projectOrchestration.agentSelfEditing to allow MCP self-edits." };
@@ -261,6 +265,3 @@ export function isEditAllowedUnderPolicy(filePath: string, config: TerminalConfi
   }
   return { allowed: true };
 }
-
-// Note: The original mergeWithDefaults is left as-is for compatibility.
-// Callers that want the enhanced policy can use loadConfig + getPolicySnapshot.

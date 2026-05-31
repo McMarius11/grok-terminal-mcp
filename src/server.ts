@@ -8,7 +8,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { loadConfig, resolveCommand, isCommandAllowed } from "./config.js";
+import { loadConfig, resolveCommand, isCommandAllowed, getPolicySnapshot } from "./config.js";
 import { VERSION } from "./version.js";
 import { executeCommand, startBackgroundProcess, normalizeForMcp, type NormalizedMcpResult } from "./executor.js";
 import { processManager } from "./processManager.js";
@@ -1449,7 +1449,18 @@ server.tool(
   }
 );
 
-registerProjectOrchestrationTools(server, currentConfig);
+server.tool(
+  "get_policy",
+  "Inspect the effective project-orchestration / agent self-editing policy (enabled state, allowed files, edit limits). Useful before any self-editing or narrow-agent work.",
+  {},
+  async () => {
+    return {
+      content: [{ type: "text", text: JSON.stringify(getPolicySnapshot(currentConfig), null, 2) }],
+    };
+  }
+);
+
+registerProjectOrchestrationTools(server, currentConfig, ROOT);
 
 // ============================================
 // Bun + Blockbench dev workflow tools (the reason this fork/extension exists)

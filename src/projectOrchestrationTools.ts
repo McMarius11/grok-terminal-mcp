@@ -65,8 +65,6 @@ function toolError(
   };
 }
 
-const ROOT = process.cwd();
-
 /**
  * Extended config to support projectOrchestration section (consumed by tools for
  * narrow scope rules, memory files, etc.). This keeps the module compatible with
@@ -101,7 +99,15 @@ async function tryReadProjectFile(filename: string): Promise<string | null> {
  *
  * All tools are completely generic and safe.
  */
-export function registerProjectOrchestrationTools(server: any, config: ExtendedTerminalConfig) {
+export function registerProjectOrchestrationTools(
+  server: any,
+  config: ExtendedTerminalConfig,
+  root: string = process.cwd(),
+) {
+  // Project root for git/memory operations. Honors the server's --root flag
+  // instead of blindly using process.cwd().
+  const ROOT = root;
+
   // ============================================
   // Tool 1: create_narrow_agent_prompt
   // ============================================
@@ -144,7 +150,7 @@ ${additionalConstraints ? `Additional constraints:\n${additionalConstraints}\n\n
 
 Mandatory rules (non-negotiable):
 ${rulesContent}
-
+${GUARDRAILS_BLOCK(config.projectOrchestration)}
 **Success criteria** (you must address these clearly in your final report):
 1. All changes are limited to the declared scope.
 2. Build / type check / relevant validation passes cleanly.
@@ -570,9 +576,8 @@ You MUST respect the above limits exactly. If a task would require touching file
     }
   );
 
-  // Update the narrow prompt creator to always inject the full guardrails + policy
-  // (the original create_narrow_agent_prompt above already exists; we enhance its output in a wrapper style note here)
-  // In practice the prompt string now contains the GUARDRAILS_BLOCK when the tool is called.
+  // create_narrow_agent_prompt injects GUARDRAILS_BLOCK(config.projectOrchestration)
+  // directly into its prompt output, so every narrow prompt carries the live policy.
 
   logger.info("Registered FULL project orchestration toolset (create_narrow + 4 intelligence + 4 memory + 2 blast radius). Guardrails + corrections attribution included. Ready for 1:1 PAN-OS scale work.");
 
