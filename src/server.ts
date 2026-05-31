@@ -313,6 +313,20 @@ server.tool(
 );
 
 server.tool(
+  "write_process_stdin",
+  "Send input to a running background process's stdin (e.g. answer an interactive prompt). Set eof=true to close stdin afterwards.",
+  {
+    sessionId: z.string(),
+    data: z.string().describe("Text to write to stdin. Include a trailing newline if the program expects one."),
+    eof: z.boolean().optional().default(false).describe("Close stdin after writing (sends EOF)."),
+  },
+  async (args) => {
+    const result = processManager.writeStdin(args.sessionId, args.data, args.eof);
+    return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  }
+);
+
+server.tool(
   "get_config",
   "Inspect the currently loaded configuration (allowed commands, shortcuts, limits).",
   {},

@@ -44,7 +44,7 @@ class ProcessManager {
     const child = spawn(command, [], {
       cwd,
       shell: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       // detached:true makes the child a process-group leader so we can later
       // signal the whole tree (shell + its grandchildren, e.g. dev servers)
       // via process.kill(-pid) instead of only killing the shell.
@@ -122,6 +122,30 @@ class ProcessManager {
       stdoutLength: p.stdout.length,
       stderrLength: p.stderr.length,
     };
+  }
+
+  /**
+   * Write data to a running process's stdin (e.g. to answer an interactive prompt).
+   * If eof is true, the stream is closed afterwards (sends EOF).
+   */
+  writeStdin(id: string, data: string, eof: boolean = false) {
+    const p = this.processes.get(id);
+    if (!p) {
+      return { success: false, error: "Process not found" };
+    }
+    if (!p.running) {
+      return { success: false, error: "Process is not running" };
+    }
+    if (!p.child.stdin || p.child.stdin.destroyed) {
+      return { success: false, error: "Process stdin is not writable" };
+    }
+    try {
+      p.child.stdin.write(data);
+      if (eof) p.child.stdin.end();
+      return { success: true, eof };
+    } catch (err: any) {
+      return { success: false, error: err.message };
+    }
   }
 
   kill(id: string, signal: string = "SIGTERM") {
