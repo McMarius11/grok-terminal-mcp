@@ -30,6 +30,20 @@ const DEFAULT_EXCLUDE_DIRS = new Set([
 export interface FileEdit {
   oldText: string;
   newText: string;
+  /** Replace every occurrence instead of requiring oldText to be unique. */
+  replaceAll?: boolean;
+}
+
+/** Counts non-overlapping occurrences of needle in haystack. */
+function countOccurrences(haystack: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let idx = haystack.indexOf(needle);
+  while (idx !== -1) {
+    count++;
+    idx = haystack.indexOf(needle, idx + needle.length);
+  }
+  return count;
 }
 
 export interface SearchResult {
@@ -90,48 +104,60 @@ export async function applyEdits(
 
     const normalizedOld = normalizeLineEndings(edit.oldText);
     const normalizedNew = normalizeLineEndings(edit.newText);
+    const replaceAll = edit.replaceAll === true;
 
     if (modifiedContent.includes(normalizedOld)) {
-      modifiedContent = modifiedContent.replace(normalizedOld, normalizedNew);
+      const occurrences = countOccurrences(modifiedContent, normalizedOld);
+      if (occurrences > 1 && !replaceAll) {
+        throw new Error(
+          `Edit text is not unique — found ${occurrences} occurrences. Add surrounding context to make it unique, or set replaceAll:true.\n\n${edit.oldText}`
+        );
+      }
+      modifiedContent = replaceAll
+        ? modifiedContent.split(normalizedOld).join(normalizedNew)
+        : modifiedContent.replace(normalizedOld, normalizedNew);
       continue;
     }
 
-    // Try flexible line-by-line matching (ignore some whitespace differences)
+    // Try flexible line-by-line matching (ignore some whitespace differences).
+    // Collect ALL matching windows first so we can reject ambiguous edits instead
+    // of silently changing the first one.
     const oldLines = normalizedOld.split("\n");
     const contentLines = modifiedContent.split("\n");
-    let matchFound = false;
+    const matchStarts: number[] = [];
 
     for (let i = 0; i <= contentLines.length - oldLines.length; i++) {
       const potentialMatch = contentLines.slice(i, i + oldLines.length);
-
-      const isMatch = oldLines.every((oldLine, j) => {
-        const contentLine = potentialMatch[j];
-        return oldLine.trim() === contentLine.trim();
-      });
-
-      if (isMatch) {
-        const originalIndent = contentLines[i].match(/^\s*/)?.[0] || "";
-        const newLines = normalizedNew.split("\n").map((line, j) => {
-          if (j === 0) return originalIndent + line.trimStart();
-          const oldIndent = oldLines[j]?.match(/^\s*/)?.[0] || "";
-          const newIndent = line.match(/^\s*/)?.[0] || "";
-          if (oldIndent && newIndent) {
-            const relativeIndent = newIndent.length - oldIndent.length;
-            return originalIndent + " ".repeat(Math.max(0, relativeIndent)) + line.trimStart();
-          }
-          return line;
-        });
-
-        contentLines.splice(i, oldLines.length, ...newLines);
-        modifiedContent = contentLines.join("\n");
-        matchFound = true;
-        break;
-      }
+      const isMatch = oldLines.every((oldLine, j) => oldLine.trim() === potentialMatch[j].trim());
+      if (isMatch) matchStarts.push(i);
     }
 
-    if (!matchFound) {
+    if (matchStarts.length === 0) {
       throw new Error(`Could not find exact match for edit:\n${edit.oldText}`);
     }
+    if (matchStarts.length > 1 && !replaceAll) {
+      throw new Error(
+        `Edit text is not unique — matched ${matchStarts.length} locations (whitespace-insensitive). Add surrounding context to make it unique, or set replaceAll:true.\n\n${edit.oldText}`
+      );
+    }
+
+    // Apply from the bottom up so earlier indices stay valid when replaceAll edits
+    // multiple windows.
+    for (const i of [...matchStarts].reverse()) {
+      const originalIndent = contentLines[i].match(/^\s*/)?.[0] || "";
+      const newLines = normalizedNew.split("\n").map((line, j) => {
+        if (j === 0) return originalIndent + line.trimStart();
+        const oldIndent = oldLines[j]?.match(/^\s*/)?.[0] || "";
+        const newIndent = line.match(/^\s*/)?.[0] || "";
+        if (oldIndent && newIndent) {
+          const relativeIndent = newIndent.length - oldIndent.length;
+          return originalIndent + " ".repeat(Math.max(0, relativeIndent)) + line.trimStart();
+        }
+        return line;
+      });
+      contentLines.splice(i, oldLines.length, ...newLines);
+    }
+    modifiedContent = contentLines.join("\n");
   }
 
   const diff = createUnifiedDiff(originalContent, modifiedContent, filePath);

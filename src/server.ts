@@ -682,8 +682,9 @@ registerTool(
 );
 
 const EditOperationSchema = z.object({
-  oldText: z.string().describe("Text to search for (must match exactly)"),
+  oldText: z.string().describe("Text to search for. Must match a UNIQUE location unless replaceAll is set; otherwise the edit is rejected as ambiguous."),
   newText: z.string().describe("Text to replace it with"),
+  replaceAll: z.boolean().optional().describe("Replace every occurrence instead of requiring oldText to be unique (default false)"),
 });
 
 const EditFileSchema = z.object({
