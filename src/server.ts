@@ -8,8 +8,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { loadConfig, resolveCommand, isCommandAllowed, getPolicySnapshot, commandNeedsApproval } from "./config.js";
+import { loadConfig, resolveCommand, isCommandAllowed, getPolicySnapshot, commandNeedsApproval, matchesBlockedPattern } from "./config.js";
 import { VERSION } from "./version.js";
+import { shellSessionManager } from "./shellSession.js";
 import { executeCommand, startBackgroundProcess, normalizeForMcp, type NormalizedMcpResult } from "./executor.js";
 import { processManager } from "./processManager.js";
 import { logger } from "./logger.js";
@@ -344,6 +345,79 @@ server.tool(
   },
   async (args) => {
     const result = processManager.writeStdin(args.sessionId, args.data, args.eof);
+    return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  }
+);
+
+// ============================================
+// Persistent shell sessions (stateful: cwd/env/state persist across runs)
+// Power tool: by design these bypass the first-token allowlist (cd/source/&&/|
+// are normal in a shell). blockedPatterns + requireApprovalFor still apply.
+// ============================================
+
+server.tool(
+  "shell_start",
+  "Start a persistent shell session. Unlike run_command, state (cwd, env, activated venvs) persists across shell_run calls. Returns a sessionId.",
+  {
+    cwd: z.string().optional().describe("Initial working directory (defaults to project root)"),
+    env: z.record(z.string()).optional().describe("Extra environment variables for the session"),
+  },
+  async (args) => {
+    try {
+      const sessionId = shellSessionManager.start({ cwd: args.cwd ?? ROOT, env: args.env });
+      logger.info(`shell_start -> ${sessionId}`);
+      return { content: [{ type: "text", text: JSON.stringify({ sessionId }) }] };
+    } catch (err: any) {
+      return toolError(err?.message || "Failed to start shell session") as any;
+    }
+  }
+);
+
+server.tool(
+  "shell_run",
+  "Run a command in a persistent shell session and wait for it to finish. State persists across calls (e.g. 'cd build' then 'make'). Returns stdout/stderr/exitCode.",
+  {
+    sessionId: z.string(),
+    command: z.string().describe("Shell command (full shell syntax allowed: pipes, &&, cd, source, ...)"),
+    timeout: z.number().int().positive().optional().describe("Timeout in ms (default 120000)"),
+    confirm: z.boolean().optional().describe("Set true to run a command that matches a requireApprovalFor pattern"),
+  },
+  async (args) => {
+    const blocked = matchesBlockedPattern(args.command, currentConfig);
+    if (blocked) {
+      logger.security(`BLOCKED (shell_run): ${args.command} → ${blocked}`);
+      return toolError(`Blocked pattern: ${blocked}`, 'blocked') as any;
+    }
+    const approvalPattern = commandNeedsApproval(args.command, currentConfig);
+    if (approvalPattern && args.confirm !== true) {
+      logger.security(`APPROVAL REQUIRED (shell_run): ${args.command} (matched "${approvalPattern}")`);
+      return toolError(
+        `Command matches requireApprovalFor pattern "${approvalPattern}". Re-run with confirm:true to proceed.`,
+        'blocked'
+      ) as any;
+    }
+    const result = await shellSessionManager.run(args.sessionId, args.command, args.timeout);
+    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+  }
+);
+
+server.tool(
+  "shell_list",
+  "List active persistent shell sessions.",
+  {},
+  async () => {
+    return { content: [{ type: "text", text: JSON.stringify({ sessions: shellSessionManager.list() }, null, 2) }] };
+  }
+);
+
+server.tool(
+  "shell_close",
+  "Close a persistent shell session (terminates its process group).",
+  {
+    sessionId: z.string(),
+  },
+  async (args) => {
+    const result = shellSessionManager.close(args.sessionId);
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   }
 );
@@ -1670,11 +1744,12 @@ async function main() {
   const shutdown = async () => {
     logger.info("Shutting down...");
     try {
-      // Kill tracked background processes so detached process groups don't
-      // outlive the server.
+      // Kill tracked background processes + shell sessions so detached process
+      // groups don't outlive the server.
       const { killed } = processManager.killAll();
-      if (killed) {
-        logger.info(`Terminated ${killed} background process(es).`);
+      const closedSessions = shellSessionManager.closeAll();
+      if (killed || closedSessions) {
+        logger.info(`Terminated ${killed} background process(es) and ${closedSessions} shell session(s).`);
       }
     } catch (e) {
       // ignore
