@@ -171,7 +171,12 @@ import {
   readTextFile,
   writeFileContent,
   searchFiles,
+  codeSearch,
+  moveFile,
+  getDirectoryTree,
+  applyUnifiedPatch,
 } from '../src/fileTools.ts';
+import { createTwoFilesPatch } from 'diff';
 
 import os from 'os';
 import path from 'path';
@@ -226,5 +231,153 @@ describe('Cancellation (basic)', () => {
     );
 
     await fs.unlink(filePath);
+  });
+});
+
+describe('edit_file uniqueness', () => {
+  it('rejects an ambiguous (non-unique) oldText', async () => {
+    const filePath = path.join(os.tmpdir(), `uniq-${Date.now()}.txt`);
+    await fs.writeFile(filePath, 'x\nx\ny');
+    await assert.rejects(
+      async () => await applyEdits(filePath, [{ oldText: 'x', newText: 'z' }]),
+      /not unique/i
+    );
+    await fs.unlink(filePath);
+  });
+
+  it('replaceAll replaces every occurrence', async () => {
+    const filePath = path.join(os.tmpdir(), `uniq2-${Date.now()}.txt`);
+    await fs.writeFile(filePath, 'x\nx\ny');
+    await applyEdits(filePath, [{ oldText: 'x', newText: 'z', replaceAll: true }]);
+    const out = await fs.readFile(filePath, 'utf8');
+    assert.equal(out, 'z\nz\ny');
+    await fs.unlink(filePath);
+  });
+
+  it('applies a unique edit normally', async () => {
+    const filePath = path.join(os.tmpdir(), `uniq3-${Date.now()}.txt`);
+    await fs.writeFile(filePath, 'x\nx\ny');
+    await applyEdits(filePath, [{ oldText: 'y', newText: 'Y' }]);
+    const out = await fs.readFile(filePath, 'utf8');
+    assert.ok(out.endsWith('Y'));
+    await fs.unlink(filePath);
+  });
+});
+
+describe('read_text_file window + line numbers', () => {
+  it('returns an offset/limit window', async () => {
+    const filePath = path.join(os.tmpdir(), `read-win-${Date.now()}.txt`);
+    await fs.writeFile(filePath, 'l1\nl2\nl3\nl4');
+    const out = await readTextFile(filePath, { offset: 2, limit: 2 });
+    assert.equal(out, 'l2\nl3');
+    await fs.unlink(filePath);
+  });
+
+  it('prefixes line numbers', async () => {
+    const filePath = path.join(os.tmpdir(), `read-ln-${Date.now()}.txt`);
+    await fs.writeFile(filePath, 'l1\nl2\nl3');
+    const out = await readTextFile(filePath, { offset: 2, limit: 1, lineNumbers: true });
+    assert.equal(out, '2\tl2');
+    await fs.unlink(filePath);
+  });
+
+  it('returns the file verbatim with no options', async () => {
+    const filePath = path.join(os.tmpdir(), `read-raw-${Date.now()}.txt`);
+    await fs.writeFile(filePath, 'a\nb\n');
+    const out = await readTextFile(filePath);
+    assert.equal(out, 'a\nb\n');
+    await fs.unlink(filePath);
+  });
+});
+
+describe('codeSearch (ripgrep or fallback)', () => {
+  it('finds matches regardless of engine', async () => {
+    const dir = path.join(os.tmpdir(), `cs-${Date.now()}`);
+    await fs.mkdir(dir);
+    await fs.writeFile(path.join(dir, 'a.txt'), 'hello NEEDLE world\nother');
+    const { engine, results } = await codeSearch(dir, 'NEEDLE');
+    assert.ok(['ripgrep', 'js'].includes(engine));
+    assert.ok(results.length >= 1);
+    assert.ok(results[0].match.includes('NEEDLE'));
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('caps results with maxResults', async () => {
+    const dir = path.join(os.tmpdir(), `cs2-${Date.now()}`);
+    await fs.mkdir(dir);
+    await fs.writeFile(path.join(dir, 'a.txt'), Array.from({ length: 20 }, () => 'MATCH').join('\n'));
+    const { results, truncated } = await codeSearch(dir, 'MATCH', { maxResults: 5 });
+    assert.ok(results.length <= 5);
+    assert.equal(truncated, true);
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe('moveFile', () => {
+  it('moves a file', async () => {
+    const src = path.join(os.tmpdir(), `mv-src-${Date.now()}.txt`);
+    const dst = path.join(os.tmpdir(), `mv-dst-${Date.now()}.txt`);
+    await fs.writeFile(src, 'movable');
+    await moveFile(src, dst);
+    const out = await fs.readFile(dst, 'utf8');
+    assert.equal(out, 'movable');
+    await assert.rejects(async () => await fs.access(src));
+    await fs.unlink(dst);
+  });
+});
+
+describe('directory_tree caps', () => {
+  it('skips default-excluded dirs and respects maxDepth/maxEntries', async () => {
+    const dir = path.join(os.tmpdir(), `tree-${Date.now()}`);
+    await fs.mkdir(path.join(dir, 'node_modules', 'pkg'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'src', 'deep'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'src', 'a.txt'), '1');
+    await fs.writeFile(path.join(dir, 'node_modules', 'pkg', 'x.txt'), '1');
+
+    const tree = await getDirectoryTree(dir);
+    const top = (tree.children || []).map((c) => c.name);
+    assert.ok(!top.includes('node_modules'), 'node_modules must be skipped');
+    assert.ok(top.includes('src'));
+
+    const shallow = await getDirectoryTree(dir, { maxDepth: 1 });
+    const src = (shallow.children || []).find((c) => c.name === 'src');
+    assert.equal(src.truncated, true, 'src should be truncated at maxDepth 1');
+
+    const capped = await getDirectoryTree(dir, { maxEntries: 1 });
+    assert.ok(JSON.stringify(capped).includes('"truncated":true'), 'tree should be truncated with maxEntries 1');
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe('apply_patch', () => {
+  it('applies a unified diff and supports dryRun', async () => {
+    const dir = path.join(os.tmpdir(), `patch-${Date.now()}`);
+    await fs.mkdir(dir);
+    const f = path.join(dir, 'a.txt');
+    await fs.writeFile(f, 'a\nb\nc\n');
+    const patch = createTwoFilesPatch('a.txt', 'a.txt', 'a\nb\nc\n', 'a\nB\nc\n');
+
+    const dry = await applyUnifiedPatch(patch, { cwd: dir, dryRun: true });
+    assert.equal(dry[0].status, 'modified');
+    assert.equal(await fs.readFile(f, 'utf8'), 'a\nb\nc\n', 'dryRun must not write');
+
+    const real = await applyUnifiedPatch(patch, { cwd: dir });
+    assert.equal(real[0].status, 'modified');
+    assert.equal(await fs.readFile(f, 'utf8'), 'a\nB\nc\n');
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('is atomic: a failing file aborts the whole patch', async () => {
+    const dir = path.join(os.tmpdir(), `patch2-${Date.now()}`);
+    await fs.mkdir(dir);
+    await fs.writeFile(path.join(dir, 'a.txt'), 'a\nb\nc\n');
+    const good = createTwoFilesPatch('a.txt', 'a.txt', 'a\nb\nc\n', 'a\nB\nc\n');
+    const bad = createTwoFilesPatch('b.txt', 'b.txt', 'WRONG\n', 'RIGHT\n'); // b.txt missing/mismatch
+    const results = await applyUnifiedPatch(good + bad, { cwd: dir });
+    const statuses = results.map((r) => r.status);
+    assert.ok(statuses.includes('failed'));
+    assert.ok(statuses.includes('skipped'));
+    assert.equal(await fs.readFile(path.join(dir, 'a.txt'), 'utf8'), 'a\nb\nc\n', 'must not write when another file fails');
+    await fs.rm(dir, { recursive: true, force: true });
   });
 });

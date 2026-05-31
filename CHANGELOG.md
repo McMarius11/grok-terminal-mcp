@@ -2,6 +2,25 @@
 
 All notable changes to grok-terminal-mcp will be documented in this file.
 
+## [0.9.0] - 2026-05-31
+### Added
+- **`apply_patch`** — apply a git-style unified diff across one or more files (incl. create/delete) **atomically**: nothing is written unless every file applies cleanly. `dryRun` reports the plan.
+
+### Changed
+- **`directory_tree` is now bounded** — skips `node_modules`/`.git`/`dist`/`build`/`.next`/`coverage` and is capped by `maxDepth` (8) and `maxEntries` (5000); truncated branches are flagged with `truncated:true`. Previously it could return an entire repo (incl. node_modules) as one huge payload.
+
+## [0.8.0] - 2026-05-31
+### Added
+- **Persistent shell sessions** — `shell_start`, `shell_run`, `shell_list`, `shell_close`. State (cwd, env, activated venvs) persists across `shell_run` calls — the big missing piece for real build workflows. Exit code + completion detected via a per-run marker; runs serialized per session.
+- **ripgrep-backed `search_files`** — regex, case-insensitivity, context lines, `.gitignore`-aware, result cap; falls back to literal substring search when `rg` is absent. Reports the engine used.
+- **`read_text_file` window + line numbers** — `offset`/`limit` line range and `lineNumbers` for navigating large files.
+- **`edit_file` `replaceAll`** option.
+
+### Fixed
+- **edit_file no longer edits the wrong location** — non-unique `oldText` is rejected as ambiguous (exact and whitespace-insensitive) unless `replaceAll` is set.
+- **Shutdown no longer leaks processes** — `processManager.killAll()` + shell-session `closeAll()` run on SIGINT/SIGTERM, so detached process groups don't outlive the server.
+- **`move_file` across filesystems** — EXDEV falls back to copy + remove.
+
 ## [0.7.0] - 2026-05-31
 ### Added
 - **Per-command environment variables** — `run_command` and `start_process` accept an optional `env` map.

@@ -15,9 +15,16 @@
  */
 
 import fs from "fs/promises";
+import * as fsSync from "fs";
 import path from "path";
-import { createTwoFilesPatch } from "diff";
+import os from "os";
+import { exec, execFile } from "child_process";
+import { promisify } from "util";
+import { createTwoFilesPatch, applyPatch, parsePatch } from "diff";
 import { minimatch } from "minimatch";
+
+const execFileAsync = promisify(execFile);
+const execAsync = promisify(exec);
 
 // Directories skipped by default during recursive content/name searches so that
 // search_symbols / find_references / search_files stay usable on real repos
@@ -30,6 +37,20 @@ const DEFAULT_EXCLUDE_DIRS = new Set([
 export interface FileEdit {
   oldText: string;
   newText: string;
+  /** Replace every occurrence instead of requiring oldText to be unique. */
+  replaceAll?: boolean;
+}
+
+/** Counts non-overlapping occurrences of needle in haystack. */
+function countOccurrences(haystack: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let idx = haystack.indexOf(needle);
+  while (idx !== -1) {
+    count++;
+    idx = haystack.indexOf(needle, idx + needle.length);
+  }
+  return count;
 }
 
 export interface SearchResult {
@@ -90,48 +111,60 @@ export async function applyEdits(
 
     const normalizedOld = normalizeLineEndings(edit.oldText);
     const normalizedNew = normalizeLineEndings(edit.newText);
+    const replaceAll = edit.replaceAll === true;
 
     if (modifiedContent.includes(normalizedOld)) {
-      modifiedContent = modifiedContent.replace(normalizedOld, normalizedNew);
+      const occurrences = countOccurrences(modifiedContent, normalizedOld);
+      if (occurrences > 1 && !replaceAll) {
+        throw new Error(
+          `Edit text is not unique — found ${occurrences} occurrences. Add surrounding context to make it unique, or set replaceAll:true.\n\n${edit.oldText}`
+        );
+      }
+      modifiedContent = replaceAll
+        ? modifiedContent.split(normalizedOld).join(normalizedNew)
+        : modifiedContent.replace(normalizedOld, normalizedNew);
       continue;
     }
 
-    // Try flexible line-by-line matching (ignore some whitespace differences)
+    // Try flexible line-by-line matching (ignore some whitespace differences).
+    // Collect ALL matching windows first so we can reject ambiguous edits instead
+    // of silently changing the first one.
     const oldLines = normalizedOld.split("\n");
     const contentLines = modifiedContent.split("\n");
-    let matchFound = false;
+    const matchStarts: number[] = [];
 
     for (let i = 0; i <= contentLines.length - oldLines.length; i++) {
       const potentialMatch = contentLines.slice(i, i + oldLines.length);
-
-      const isMatch = oldLines.every((oldLine, j) => {
-        const contentLine = potentialMatch[j];
-        return oldLine.trim() === contentLine.trim();
-      });
-
-      if (isMatch) {
-        const originalIndent = contentLines[i].match(/^\s*/)?.[0] || "";
-        const newLines = normalizedNew.split("\n").map((line, j) => {
-          if (j === 0) return originalIndent + line.trimStart();
-          const oldIndent = oldLines[j]?.match(/^\s*/)?.[0] || "";
-          const newIndent = line.match(/^\s*/)?.[0] || "";
-          if (oldIndent && newIndent) {
-            const relativeIndent = newIndent.length - oldIndent.length;
-            return originalIndent + " ".repeat(Math.max(0, relativeIndent)) + line.trimStart();
-          }
-          return line;
-        });
-
-        contentLines.splice(i, oldLines.length, ...newLines);
-        modifiedContent = contentLines.join("\n");
-        matchFound = true;
-        break;
-      }
+      const isMatch = oldLines.every((oldLine, j) => oldLine.trim() === potentialMatch[j].trim());
+      if (isMatch) matchStarts.push(i);
     }
 
-    if (!matchFound) {
+    if (matchStarts.length === 0) {
       throw new Error(`Could not find exact match for edit:\n${edit.oldText}`);
     }
+    if (matchStarts.length > 1 && !replaceAll) {
+      throw new Error(
+        `Edit text is not unique — matched ${matchStarts.length} locations (whitespace-insensitive). Add surrounding context to make it unique, or set replaceAll:true.\n\n${edit.oldText}`
+      );
+    }
+
+    // Apply from the bottom up so earlier indices stay valid when replaceAll edits
+    // multiple windows.
+    for (const i of [...matchStarts].reverse()) {
+      const originalIndent = contentLines[i].match(/^\s*/)?.[0] || "";
+      const newLines = normalizedNew.split("\n").map((line, j) => {
+        if (j === 0) return originalIndent + line.trimStart();
+        const oldIndent = oldLines[j]?.match(/^\s*/)?.[0] || "";
+        const newIndent = line.match(/^\s*/)?.[0] || "";
+        if (oldIndent && newIndent) {
+          const relativeIndent = newIndent.length - oldIndent.length;
+          return originalIndent + " ".repeat(Math.max(0, relativeIndent)) + line.trimStart();
+        }
+        return line;
+      });
+      contentLines.splice(i, oldLines.length, ...newLines);
+    }
+    modifiedContent = contentLines.join("\n");
   }
 
   const diff = createUnifiedDiff(originalContent, modifiedContent, filePath);
@@ -161,31 +194,159 @@ export async function applyEdits(
   return `${"`".repeat(numBackticks)}diff\n${diff}${"`".repeat(numBackticks)}\n`;
 }
 
+export interface ReadOptions {
+  head?: number;        // first N lines
+  tail?: number;        // last N lines
+  offset?: number;      // 1-based start line of a window
+  limit?: number;       // number of lines from offset
+  lineNumbers?: boolean; // prefix each line with "N\t"
+}
+
+export interface PatchResult {
+  file: string;
+  status: 'modified' | 'created' | 'deleted' | 'failed' | 'skipped';
+  error?: string;
+}
+
+function stripAbPrefix(name: string): string {
+  if (!name || name === '/dev/null') return name;
+  return name.replace(/^[ab]\//, "");
+}
+
 /**
- * Reads a text file with optional head/tail support
+ * Applies a unified diff (possibly spanning multiple files, incl. create/delete)
+ * atomically: every hunk is applied in memory first, and nothing is written
+ * unless ALL files apply cleanly. dryRun reports what would happen.
+ * Built on the `diff` package's parsePatch/applyPatch.
+ */
+export async function applyUnifiedPatch(
+  patchText: string,
+  options: { cwd?: string; dryRun?: boolean } = {}
+): Promise<PatchResult[]> {
+  const cwd = options.cwd || process.cwd();
+  const dryRun = options.dryRun || false;
+
+  const parsed = parsePatch(patchText);
+  if (parsed.length === 0) {
+    throw new Error("No file patches found in the provided diff.");
+  }
+
+  interface Plan { name: string; target: string; kind: 'write' | 'delete'; content?: string; }
+  const plans: Plan[] = [];
+  const results: PatchResult[] = [];
+  let anyFailed = false;
+
+  // Phase 1: resolve + apply in memory.
+  for (const p of parsed) {
+    const oldName = stripAbPrefix(p.oldFileName || "");
+    const newName = stripAbPrefix(p.newFileName || "");
+    const isCreate = p.oldFileName === "/dev/null";
+    const isDelete = p.newFileName === "/dev/null";
+    const name = isDelete ? oldName : (newName || oldName);
+
+    if (!name || name === "/dev/null") {
+      results.push({ file: "(unknown)", status: "failed", error: "Could not determine target file from patch header." });
+      anyFailed = true;
+      continue;
+    }
+    const target = path.resolve(cwd, name);
+
+    if (isDelete) {
+      plans.push({ name, target, kind: "delete" });
+      continue;
+    }
+
+    let source = "";
+    if (!isCreate) {
+      try {
+        source = await fs.readFile(target, "utf-8");
+      } catch (e: any) {
+        results.push({ file: name, status: "failed", error: `Cannot read ${name}: ${e.message}` });
+        anyFailed = true;
+        continue;
+      }
+    }
+
+    const applied = applyPatch(source, p);
+    if (applied === false) {
+      results.push({ file: name, status: "failed", error: "Patch did not apply cleanly (context mismatch)." });
+      anyFailed = true;
+      continue;
+    }
+    plans.push({ name, target, kind: "write", content: applied as string });
+  }
+
+  // Atomic abort: if anything failed, write nothing and mark the rest skipped.
+  if (anyFailed) {
+    for (const pl of plans) {
+      results.push({ file: pl.name, status: "skipped", error: "Aborted: another file in the patch failed to apply." });
+    }
+    return results;
+  }
+
+  // Phase 2: apply (unless dryRun).
+  for (const pl of plans) {
+    try {
+      if (pl.kind === "delete") {
+        if (!dryRun) await fs.rm(pl.target, { force: true });
+        results.push({ file: pl.name, status: "deleted" });
+      } else {
+        const existed = await fs.access(pl.target).then(() => true).catch(() => false);
+        if (!dryRun) {
+          await fs.mkdir(path.dirname(pl.target), { recursive: true });
+          await fs.writeFile(pl.target, pl.content ?? "", "utf-8");
+        }
+        results.push({ file: pl.name, status: existed ? "modified" : "created" });
+      }
+    } catch (err: any) {
+      results.push({ file: pl.name, status: "failed", error: err?.message || "Failed to write" });
+    }
+  }
+  return results;
+}
+
+/**
+ * Reads a text file with optional head/tail, an offset/limit line window, and
+ * optional line numbers — all of which help agents navigate large files.
  */
 export async function readTextFile(
   filePath: string,
-  head?: number,
-  tail?: number
+  options: ReadOptions = {}
 ): Promise<string> {
+  const { head, tail, offset, limit, lineNumbers } = options;
   const content = await fs.readFile(filePath, "utf-8");
 
   if (head && tail) {
     throw new Error("Cannot specify both head and tail");
   }
 
+  // No selection and no formatting → return the file verbatim (preserve bytes).
+  if (!head && !tail && offset === undefined && limit === undefined && !lineNumbers) {
+    return content;
+  }
+
   const lines = content.split(/\r?\n/);
+  let selected: string[];
+  let startLine = 1; // 1-based line number of selected[0]
 
-  if (head) {
-    return lines.slice(0, head).join("\n");
+  if (offset !== undefined || limit !== undefined) {
+    const start = Math.max(1, offset ?? 1);
+    const end = limit !== undefined ? start + limit - 1 : lines.length;
+    selected = lines.slice(start - 1, end);
+    startLine = start;
+  } else if (head) {
+    selected = lines.slice(0, head);
+  } else if (tail) {
+    selected = lines.slice(-tail);
+    startLine = Math.max(1, lines.length - tail + 1);
+  } else {
+    selected = lines;
   }
 
-  if (tail) {
-    return lines.slice(-tail).join("\n");
+  if (lineNumbers) {
+    return selected.map((line, i) => `${startLine + i}\t${line}`).join("\n");
   }
-
-  return content;
+  return selected.join("\n");
 }
 
 /**
@@ -247,6 +408,128 @@ export async function searchFiles(
   return results;
 }
 
+export interface CodeSearchOptions {
+  regex?: boolean;          // treat pattern as a regex (default: literal)
+  ignoreCase?: boolean;
+  contextLines?: number;    // include N lines of context around matches
+  maxResults?: number;      // cap total results (default 500)
+  excludePatterns?: string[];
+}
+
+export interface CodeSearchResult extends SearchResult {
+  context?: boolean;        // true for context lines (not the match itself)
+}
+
+let _ripgrepPath: string | null | undefined = undefined;
+
+const RIPGREP_CANDIDATES: string[] = [
+  // Grok TUI vendored ripgrep (the one that comes with the Grok Build TUI)
+  path.join(os.homedir(), ".grok", "vendor", "rg-15.0.0-x86_64-unknown-linux-musl"),
+  path.join(os.homedir(), ".grok", "vendor", "rg"),
+  // Common system / user locations
+  "/usr/bin/rg",
+  "/usr/local/bin/rg",
+  path.join(os.homedir(), ".cargo", "bin", "rg"),
+  path.join(os.homedir(), ".local", "bin", "rg"),
+];
+
+export async function getRipgrepPath(): Promise<string | null> {
+  if (_ripgrepPath !== undefined) return _ripgrepPath;
+
+  // 1. Check PATH (most common case)
+  try {
+    const { stdout } = await execAsync("command -v rg || which rg 2>/dev/null || echo ''", { timeout: 3000 });
+    const p = stdout.trim();
+    if (p && fsSync.existsSync(p)) {
+      _ripgrepPath = p;
+      return p;
+    }
+  } catch {}
+
+  // 2. Check known candidate locations (especially the Grok vendor binary)
+  for (const candidate of RIPGREP_CANDIDATES) {
+    if (fsSync.existsSync(candidate)) {
+      _ripgrepPath = candidate;
+      return candidate;
+    }
+  }
+
+  // 3. Dynamic scan of ~/.grok/vendor for any rg* binary (future-proof against version bumps)
+  try {
+    const vendorDir = path.join(os.homedir(), ".grok", "vendor");
+    const entries = await fs.readdir(vendorDir);
+    for (const entry of entries) {
+      if (entry.startsWith("rg")) {
+        const full = path.join(vendorDir, entry);
+        if (fsSync.existsSync(full)) {
+          _ripgrepPath = full;
+          return full;
+        }
+      }
+    }
+  } catch {}
+
+  _ripgrepPath = null;
+  return null;
+}
+
+async function ripgrepAvailable(): Promise<boolean> {
+  return (await getRipgrepPath()) !== null;
+}
+
+/**
+ * Searches file contents, preferring ripgrep (regex, .gitignore-aware, fast) and
+ * falling back to the built-in substring walk when rg is unavailable. Returns the
+ * engine used so callers can surface it.
+ */
+export async function codeSearch(
+  rootPath: string,
+  pattern: string,
+  options: CodeSearchOptions = {}
+): Promise<{ engine: "ripgrep" | "js"; results: CodeSearchResult[]; truncated: boolean }> {
+  const maxResults = options.maxResults ?? 500;
+
+  // The JS fallback only does literal substring matching, so it cannot honor
+  // regex/context/ignoreCase — use it only when rg is missing.
+  const rgPath = await getRipgrepPath();
+  if (rgPath) {
+    const args = ["--json", "--line-number"];
+    if (options.ignoreCase) args.push("-i");
+    if (!options.regex) args.push("-F"); // fixed-string (literal) by default
+    if (options.contextLines && options.contextLines > 0) args.push("-C", String(options.contextLines));
+    for (const ex of options.excludePatterns || []) args.push("-g", `!${ex}`);
+    args.push("--", pattern, rootPath);
+
+    try {
+      const { stdout } = await execFileAsync(rgPath, args, { maxBuffer: 32 * 1024 * 1024 });
+      const results: CodeSearchResult[] = [];
+      let truncated = false;
+      for (const line of stdout.split("\n")) {
+        if (!line) continue;
+        let obj: any;
+        try { obj = JSON.parse(line); } catch { continue; }
+        if (obj.type !== "match" && obj.type !== "context") continue;
+        if (results.length >= maxResults) { truncated = true; break; }
+        results.push({
+          path: obj.data?.path?.text ?? "",
+          line: obj.data?.line_number ?? 0,
+          match: (obj.data?.lines?.text ?? "").replace(/\n$/, ""),
+          ...(obj.type === "context" ? { context: true } : {}),
+        });
+      }
+      return { engine: "ripgrep", results, truncated };
+    } catch (err: any) {
+      // rg exit code 1 = no matches (not an error)
+      if (err?.code === 1) return { engine: "ripgrep", results: [], truncated: false };
+      // any other failure → fall through to the JS engine
+    }
+  }
+
+  const jsResults = await searchFiles(rootPath, pattern, options.excludePatterns || []);
+  const truncated = jsResults.length > maxResults;
+  return { engine: "js", results: jsResults.slice(0, maxResults), truncated };
+}
+
 // ============================================
 // Additional Structured Filesystem Tools
 // These complete the feature set so grok-terminal-mcp can serve as a
@@ -297,28 +580,45 @@ export interface TreeEntry {
   name: string;
   type: 'file' | 'directory';
   children?: TreeEntry[];
+  truncated?: boolean;   // set when this directory was cut off by maxDepth/maxEntries
+}
+
+export interface DirectoryTreeOptions {
+  excludePatterns?: string[];
+  maxDepth?: number;     // default 8 — guards against very deep trees
+  maxEntries?: number;   // default 5000 — guards against huge payloads
 }
 
 /**
- * Returns a recursive directory tree.
- * Respects exclude patterns (glob style, relative to root).
+ * Returns a recursive directory tree. Skips DEFAULT_EXCLUDE_DIRS (node_modules,
+ * .git, …) and honors maxDepth/maxEntries so a call on a real repo root can't
+ * blow up the response. Respects extra exclude patterns (glob, relative to root).
  */
 export async function getDirectoryTree(
   dirPath: string,
-  excludePatterns: string[] = []
+  options: DirectoryTreeOptions = {}
 ): Promise<TreeEntry> {
-  async function walk(currentPath: string, basePath: string): Promise<TreeEntry> {
-    const name = path.basename(currentPath);
-    const relative = path.relative(basePath, currentPath);
+  const excludePatterns = options.excludePatterns || [];
+  const maxDepth = options.maxDepth ?? 8;
+  const maxEntries = options.maxEntries ?? 5000;
+  let count = 0;
 
-    if (relative && excludePatterns.some((pat) => minimatch(relative, pat))) {
-      return { name, type: 'directory', children: [] };
+  async function walk(currentPath: string, basePath: string, depth: number): Promise<TreeEntry> {
+    const name = path.basename(currentPath);
+
+    if (depth >= maxDepth) {
+      return { name, type: 'directory', truncated: true };
     }
 
     const entries = await fs.readdir(currentPath, { withFileTypes: true });
     const children: TreeEntry[] = [];
+    let cut = false;
 
     for (const entry of entries) {
+      if (entry.isDirectory() && DEFAULT_EXCLUDE_DIRS.has(entry.name)) {
+        continue;
+      }
+
       const full = path.join(currentPath, entry.name);
       const rel = path.relative(basePath, full);
 
@@ -326,21 +626,31 @@ export async function getDirectoryTree(
         continue;
       }
 
+      if (count >= maxEntries) {
+        cut = true;
+        break;
+      }
+      count++;
+
+      // Symlinks are reported as files (isDirectory() is false for the link
+      // itself), so the walk never follows them — no symlink-cycle risk.
       if (entry.isDirectory()) {
-        children.push(await walk(full, basePath));
+        children.push(await walk(full, basePath, depth + 1));
       } else {
         children.push({ name: entry.name, type: 'file' });
       }
     }
 
-    return {
+    const node: TreeEntry = {
       name,
       type: 'directory',
       children: children.length > 0 ? children : undefined,
     };
+    if (cut) node.truncated = true;
+    return node;
   }
 
-  return walk(dirPath, dirPath);
+  return walk(dirPath, dirPath, 0);
 }
 
 /**
@@ -362,7 +672,17 @@ export async function moveFile(source: string, destination: string): Promise<voi
     throw new Error("Source and destination are the same");
   }
 
-  await fs.rename(source, destination);
+  try {
+    await fs.rename(source, destination);
+  } catch (err: any) {
+    // rename fails across filesystems/mounts (EXDEV) — fall back to copy + remove.
+    if (err?.code === "EXDEV") {
+      await fs.cp(source, destination, { recursive: true });
+      await fs.rm(source, { recursive: true, force: true });
+    } else {
+      throw err;
+    }
+  }
 }
 
 export interface FileInfo {

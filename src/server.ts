@@ -8,8 +8,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { loadConfig, resolveCommand, isCommandAllowed, getPolicySnapshot, commandNeedsApproval } from "./config.js";
+import { loadConfig, resolveCommand, isCommandAllowed, getPolicySnapshot, commandNeedsApproval, matchesBlockedPattern } from "./config.js";
 import { VERSION } from "./version.js";
+import { shellSessionManager } from "./shellSession.js";
 import { executeCommand, startBackgroundProcess, normalizeForMcp, type NormalizedMcpResult } from "./executor.js";
 import { processManager } from "./processManager.js";
 import { logger } from "./logger.js";
@@ -18,7 +19,8 @@ import {
   readTextFile,
   writeFileContent,
   applyEdits,
-  searchFiles,
+  applyUnifiedPatch,
+  codeSearch,
   listDirectory,
   getDirectoryTree,
   createDirectory,
@@ -348,6 +350,79 @@ server.tool(
   }
 );
 
+// ============================================
+// Persistent shell sessions (stateful: cwd/env/state persist across runs)
+// Power tool: by design these bypass the first-token allowlist (cd/source/&&/|
+// are normal in a shell). blockedPatterns + requireApprovalFor still apply.
+// ============================================
+
+server.tool(
+  "shell_start",
+  "Start a persistent shell session. Unlike run_command, state (cwd, env, activated venvs) persists across shell_run calls. Returns a sessionId.",
+  {
+    cwd: z.string().optional().describe("Initial working directory (defaults to project root)"),
+    env: z.record(z.string()).optional().describe("Extra environment variables for the session"),
+  },
+  async (args) => {
+    try {
+      const sessionId = shellSessionManager.start({ cwd: args.cwd ?? ROOT, env: args.env });
+      logger.info(`shell_start -> ${sessionId}`);
+      return { content: [{ type: "text", text: JSON.stringify({ sessionId }) }] };
+    } catch (err: any) {
+      return toolError(err?.message || "Failed to start shell session") as any;
+    }
+  }
+);
+
+server.tool(
+  "shell_run",
+  "Run a command in a persistent shell session and wait for it to finish. State persists across calls (e.g. 'cd build' then 'make'). Returns stdout/stderr/exitCode.",
+  {
+    sessionId: z.string(),
+    command: z.string().describe("Shell command (full shell syntax allowed: pipes, &&, cd, source, ...)"),
+    timeout: z.number().int().positive().optional().describe("Timeout in ms (default 120000)"),
+    confirm: z.boolean().optional().describe("Set true to run a command that matches a requireApprovalFor pattern"),
+  },
+  async (args) => {
+    const blocked = matchesBlockedPattern(args.command, currentConfig);
+    if (blocked) {
+      logger.security(`BLOCKED (shell_run): ${args.command} → ${blocked}`);
+      return toolError(`Blocked pattern: ${blocked}`, 'blocked') as any;
+    }
+    const approvalPattern = commandNeedsApproval(args.command, currentConfig);
+    if (approvalPattern && args.confirm !== true) {
+      logger.security(`APPROVAL REQUIRED (shell_run): ${args.command} (matched "${approvalPattern}")`);
+      return toolError(
+        `Command matches requireApprovalFor pattern "${approvalPattern}". Re-run with confirm:true to proceed.`,
+        'blocked'
+      ) as any;
+    }
+    const result = await shellSessionManager.run(args.sessionId, args.command, args.timeout);
+    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+  }
+);
+
+server.tool(
+  "shell_list",
+  "List active persistent shell sessions.",
+  {},
+  async () => {
+    return { content: [{ type: "text", text: JSON.stringify({ sessions: shellSessionManager.list() }, null, 2) }] };
+  }
+);
+
+server.tool(
+  "shell_close",
+  "Close a persistent shell session (terminates its process group).",
+  {
+    sessionId: z.string(),
+  },
+  async (args) => {
+    const result = shellSessionManager.close(args.sessionId);
+    return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  }
+);
+
 server.tool(
   "get_config",
   "Inspect the currently loaded configuration (allowed commands, shortcuts, limits).",
@@ -640,6 +715,9 @@ const ReadTextFileSchema = z.object({
   path: z.string().describe("Path to the file to read"),
   head: z.number().optional().describe("Return only the first N lines"),
   tail: z.number().optional().describe("Return only the last N lines"),
+  offset: z.number().int().positive().optional().describe("1-based start line of a window to read"),
+  limit: z.number().int().positive().optional().describe("Number of lines to read starting at offset"),
+  lineNumbers: z.boolean().optional().describe("Prefix each returned line with its line number"),
 });
 
 registerTool(
@@ -649,7 +727,13 @@ registerTool(
   async (args: any, extra?: any) => {
     logger.info(`Tool called: read_text_file -> ${args.path}`);
     try {
-      const content = await readTextFile(args.path, args.head, args.tail);
+      const content = await readTextFile(args.path, {
+        head: args.head,
+        tail: args.tail,
+        offset: args.offset,
+        limit: args.limit,
+        lineNumbers: args.lineNumbers,
+      });
       return {
         content: [{ type: "text", text: content }],
       };
@@ -682,8 +766,9 @@ registerTool(
 );
 
 const EditOperationSchema = z.object({
-  oldText: z.string().describe("Text to search for (must match exactly)"),
+  oldText: z.string().describe("Text to search for. Must match a UNIQUE location unless replaceAll is set; otherwise the edit is rejected as ambiguous."),
   newText: z.string().describe("Text to replace it with"),
+  replaceAll: z.boolean().optional().describe("Replace every occurrence instead of requiring oldText to be unique (default false)"),
 });
 
 const EditFileSchema = z.object({
@@ -709,22 +794,68 @@ registerTool(
   }
 );
 
+const ApplyPatchSchema = z.object({
+  patch: z.string().describe("A unified diff (git-style), may span multiple files including creations (/dev/null) and deletions"),
+  cwd: z.string().optional().describe("Base directory the patch paths are relative to (defaults to project root)"),
+  dryRun: z.boolean().optional().default(false).describe("If true, report what would change without writing"),
+});
+
+registerTool(
+  "apply_patch",
+  "Apply a unified (git-style) diff across one or more files atomically — nothing is written unless every file applies cleanly. Supports creations and deletions. Use dryRun first to verify.",
+  ApplyPatchSchema,
+  async (args: any) => {
+    logger.info(`Tool called: apply_patch (dryRun=${args.dryRun})`);
+    try {
+      const results = await applyUnifiedPatch(args.patch, { cwd: args.cwd ?? ROOT, dryRun: args.dryRun });
+      const ok = results.every((r) => r.status !== "failed" && r.status !== "skipped");
+      return {
+        content: [{ type: "text", text: JSON.stringify({ ok, dryRun: !!args.dryRun, results }, null, 2) }],
+        ...(ok ? {} : { isError: true }),
+      };
+    } catch (err: any) {
+      return toolError(err?.message || "Failed to apply patch", "execution") as any;
+    }
+  }
+);
+
 const SearchFilesSchema = z.object({
   path: z.string().describe("Root directory to search in"),
-  pattern: z.string().describe("Text pattern to search for inside files"),
+  pattern: z.string().describe("Pattern to search for inside files (literal by default, regex if regex=true)"),
   excludePatterns: z.array(z.string()).optional().default([]).describe("Glob patterns to exclude (e.g. node_modules/**, *.log)"),
+  regex: z.boolean().optional().describe("Treat pattern as a regular expression (requires ripgrep)"),
+  ignoreCase: z.boolean().optional().describe("Case-insensitive search (requires ripgrep)"),
+  contextLines: z.number().int().nonnegative().optional().describe("Include N lines of context around each match (requires ripgrep)"),
+  maxResults: z.number().int().positive().optional().describe("Cap total results (default 500)"),
 });
 
 registerTool(
   "search_files",
-  "Recursively search for a text pattern inside files. Much more convenient than manual grep for complex searches.",
+  "Recursively search for a pattern inside files. Uses ripgrep when available (regex, case-insensitivity, context lines, .gitignore-aware) and falls back to a literal substring search otherwise.",
   SearchFilesSchema,
   async (args: any, extra?: any) => {
     logger.info(`Tool called: search_files -> ${args.path}`);
     try {
-      const results = await searchFiles(args.path, args.pattern, args.excludePatterns);
+      const { engine, results, truncated } = await codeSearch(args.path, args.pattern, {
+        regex: args.regex,
+        ignoreCase: args.ignoreCase,
+        contextLines: args.contextLines,
+        maxResults: args.maxResults,
+        excludePatterns: args.excludePatterns,
+      });
       return {
-        content: [{ type: "text", text: JSON.stringify(results, null, 2) }],
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            engine,
+            truncated,
+            count: results.length,
+            results,
+            ...(engine === "js" && (args.regex || args.ignoreCase || args.contextLines)
+              ? { note: "ripgrep not found — fell back to literal substring search; regex/ignoreCase/contextLines were ignored." }
+              : {}),
+          }, null, 2),
+        }],
       };
     } catch (err: any) {
       return toolError(err?.message || "Failed to search files", "execution") as any;
@@ -763,16 +894,22 @@ registerTool(
 const DirectoryTreeSchema = z.object({
   path: z.string().describe("Root directory for the tree"),
   excludePatterns: z.array(z.string()).optional().default([]).describe("Glob patterns to exclude (e.g. node_modules/**, .git/**)"),
+  maxDepth: z.number().int().positive().optional().describe("Maximum recursion depth (default 8)"),
+  maxEntries: z.number().int().positive().optional().describe("Maximum total entries before truncating (default 5000)"),
 });
 
 registerTool(
   "directory_tree",
-  "Returns a recursive directory tree as structured JSON. Excellent for understanding project layout.",
+  "Returns a recursive directory tree as structured JSON. Skips node_modules/.git/dist/build/.next/coverage and is bounded by maxDepth/maxEntries so it stays small on real repos. Truncated branches are flagged with truncated:true.",
   DirectoryTreeSchema,
   async (args: any) => {
     logger.info(`Tool called: directory_tree -> ${args.path}`);
     try {
-      const tree = await getDirectoryTree(args.path, args.excludePatterns);
+      const tree = await getDirectoryTree(args.path, {
+        excludePatterns: args.excludePatterns,
+        maxDepth: args.maxDepth,
+        maxEntries: args.maxEntries,
+      });
       return {
         content: [{ type: "text", text: JSON.stringify(tree, null, 2) }],
       };
@@ -1638,6 +1775,17 @@ async function main() {
   // Graceful shutdown
   const shutdown = async () => {
     logger.info("Shutting down...");
+    try {
+      // Kill tracked background processes + shell sessions so detached process
+      // groups don't outlive the server.
+      const { killed } = processManager.killAll();
+      const closedSessions = shellSessionManager.closeAll();
+      if (killed || closedSessions) {
+        logger.info(`Terminated ${killed} background process(es) and ${closedSessions} shell session(s).`);
+      }
+    } catch (e) {
+      // ignore
+    }
     try {
       await server.close();
     } catch (e) {

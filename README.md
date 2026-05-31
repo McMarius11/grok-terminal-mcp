@@ -81,15 +81,26 @@ then falls back to `~/.grok-terminal.json`, then built-in defaults). See
 `confirm`; background processes support stdin, per-command env, and **tree-kill** (the whole
 process group, so dev servers don't get orphaned).
 
+**Persistent shell sessions**
+`shell_start`, `shell_run`, `shell_list`, `shell_close`
+— a stateful shell where `cwd`, env, activated virtualenvs and shell state **persist across
+commands** (e.g. `cd build` then `make`). Full shell syntax (pipes, `&&`, …) is allowed; as a power
+tool these bypass the first-token allowlist, but `blockedPatterns` + `requireApprovalFor` still apply.
+
 **Project shortcuts & status**
 `run_build`, `run_check_fast`, `run_verify_all`, `run_script`, `list_scripts`, `quick_check`,
 `project_info`, `deps_outdated`, `dev_status`, `start_dev_session`
 
 **Files**
-`read_text_file`, `read_multiple_files`, `write_file`, `edit_file`, `search_files`, `find_files`,
-`list_directory`, `directory_tree`, `create_directory`, `move_file`, `get_file_info`,
+`read_text_file`, `read_multiple_files`, `write_file`, `edit_file`, `apply_patch`, `search_files`,
+`find_files`, `list_directory`, `directory_tree`, `create_directory`, `move_file`, `get_file_info`,
 `read_json`, `write_json`
-— `edit_file` does unified-diff edits with dry-run; recursive search skips
+— `read_text_file` supports `head`/`tail`, an `offset`/`limit` line window and `lineNumbers`;
+`edit_file` does targeted replacements with dry-run and **rejects ambiguous (non-unique) `oldText`**
+unless `replaceAll` is set; `apply_patch` applies a git-style unified diff across multiple files
+**atomically** (incl. create/delete, with `dryRun`); `search_files` uses **ripgrep** when available
+(regex, `ignoreCase`, `contextLines`, `.gitignore`-aware) and falls back to a literal substring
+search; `directory_tree` is bounded (`maxDepth`/`maxEntries`); recursive operations skip
 `node_modules`/`.git`/`dist`/`build`/`.next`/`coverage` by default.
 
 **Git**
