@@ -74,6 +74,31 @@ describe('Executor', () => {
       assert.ok(err.message.includes('Blocked'));
     }
   });
+
+  it('should pass through per-command env vars', async () => {
+    const result = await executeCommand(
+      'node -e "process.stdout.write(process.env.GROK_TEST_VAR || \'\')"',
+      config,
+      { timeout: 5000, env: { GROK_TEST_VAR: 'env-works' } }
+    );
+    assert.equal(result.exitCode, 0);
+    assert.ok(result.stdout.includes('env-works'));
+  });
+
+  it('should reject shell metacharacters in strict mode', async () => {
+    const strict = { ...config, securityMode: 'strict' };
+    await assert.rejects(
+      async () => await executeCommand('echo a && echo b', strict, { timeout: 5000 }),
+      /strict/i
+    );
+  });
+
+  it('should run clean commands in strict mode', async () => {
+    const strict = { ...config, securityMode: 'strict' };
+    const result = await executeCommand('echo hello', strict, { timeout: 5000 });
+    assert.equal(result.exitCode, 0);
+    assert.ok(result.stdout.includes('hello'));
+  });
 });
 
 // Tests for output normalization (new in 0.4.x)

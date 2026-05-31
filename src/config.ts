@@ -97,7 +97,9 @@ export function loadConfig(
   }
 
   console.error(`[grok-terminal-mcp] Using default configuration`);
-  return { ...DEFAULT_CONFIG, _loadedFrom: null };
+  // Run the defaults through the same enhancer so the returned shape (incl.
+  // projectOrchestration) is consistent whether or not a config file was found.
+  return enhanceWithOrchestrationPolicy({ ...DEFAULT_CONFIG, _loadedFrom: null }, {});
 }
 
 function mergeWithDefaults(userConfig: any, loadedFrom: string): TerminalConfig {
