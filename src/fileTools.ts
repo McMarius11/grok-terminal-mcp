@@ -18,7 +18,7 @@ import fs from "fs/promises";
 import path from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
-import { createTwoFilesPatch } from "diff";
+import { createTwoFilesPatch, applyPatch, parsePatch } from "diff";
 import { minimatch } from "minimatch";
 
 const execFileAsync = promisify(execFile);
@@ -197,6 +197,109 @@ export interface ReadOptions {
   offset?: number;      // 1-based start line of a window
   limit?: number;       // number of lines from offset
   lineNumbers?: boolean; // prefix each line with "N\t"
+}
+
+export interface PatchResult {
+  file: string;
+  status: 'modified' | 'created' | 'deleted' | 'failed' | 'skipped';
+  error?: string;
+}
+
+function stripAbPrefix(name: string): string {
+  if (!name || name === '/dev/null') return name;
+  return name.replace(/^[ab]\//, "");
+}
+
+/**
+ * Applies a unified diff (possibly spanning multiple files, incl. create/delete)
+ * atomically: every hunk is applied in memory first, and nothing is written
+ * unless ALL files apply cleanly. dryRun reports what would happen.
+ * Built on the `diff` package's parsePatch/applyPatch.
+ */
+export async function applyUnifiedPatch(
+  patchText: string,
+  options: { cwd?: string; dryRun?: boolean } = {}
+): Promise<PatchResult[]> {
+  const cwd = options.cwd || process.cwd();
+  const dryRun = options.dryRun || false;
+
+  const parsed = parsePatch(patchText);
+  if (parsed.length === 0) {
+    throw new Error("No file patches found in the provided diff.");
+  }
+
+  interface Plan { name: string; target: string; kind: 'write' | 'delete'; content?: string; }
+  const plans: Plan[] = [];
+  const results: PatchResult[] = [];
+  let anyFailed = false;
+
+  // Phase 1: resolve + apply in memory.
+  for (const p of parsed) {
+    const oldName = stripAbPrefix(p.oldFileName || "");
+    const newName = stripAbPrefix(p.newFileName || "");
+    const isCreate = p.oldFileName === "/dev/null";
+    const isDelete = p.newFileName === "/dev/null";
+    const name = isDelete ? oldName : (newName || oldName);
+
+    if (!name || name === "/dev/null") {
+      results.push({ file: "(unknown)", status: "failed", error: "Could not determine target file from patch header." });
+      anyFailed = true;
+      continue;
+    }
+    const target = path.resolve(cwd, name);
+
+    if (isDelete) {
+      plans.push({ name, target, kind: "delete" });
+      continue;
+    }
+
+    let source = "";
+    if (!isCreate) {
+      try {
+        source = await fs.readFile(target, "utf-8");
+      } catch (e: any) {
+        results.push({ file: name, status: "failed", error: `Cannot read ${name}: ${e.message}` });
+        anyFailed = true;
+        continue;
+      }
+    }
+
+    const applied = applyPatch(source, p);
+    if (applied === false) {
+      results.push({ file: name, status: "failed", error: "Patch did not apply cleanly (context mismatch)." });
+      anyFailed = true;
+      continue;
+    }
+    plans.push({ name, target, kind: "write", content: applied as string });
+  }
+
+  // Atomic abort: if anything failed, write nothing and mark the rest skipped.
+  if (anyFailed) {
+    for (const pl of plans) {
+      results.push({ file: pl.name, status: "skipped", error: "Aborted: another file in the patch failed to apply." });
+    }
+    return results;
+  }
+
+  // Phase 2: apply (unless dryRun).
+  for (const pl of plans) {
+    try {
+      if (pl.kind === "delete") {
+        if (!dryRun) await fs.rm(pl.target, { force: true });
+        results.push({ file: pl.name, status: "deleted" });
+      } else {
+        const existed = await fs.access(pl.target).then(() => true).catch(() => false);
+        if (!dryRun) {
+          await fs.mkdir(path.dirname(pl.target), { recursive: true });
+          await fs.writeFile(pl.target, pl.content ?? "", "utf-8");
+        }
+        results.push({ file: pl.name, status: existed ? "modified" : "created" });
+      }
+    } catch (err: any) {
+      results.push({ file: pl.name, status: "failed", error: err?.message || "Failed to write" });
+    }
+  }
+  return results;
 }
 
 /**
@@ -428,28 +531,45 @@ export interface TreeEntry {
   name: string;
   type: 'file' | 'directory';
   children?: TreeEntry[];
+  truncated?: boolean;   // set when this directory was cut off by maxDepth/maxEntries
+}
+
+export interface DirectoryTreeOptions {
+  excludePatterns?: string[];
+  maxDepth?: number;     // default 8 — guards against very deep trees
+  maxEntries?: number;   // default 5000 — guards against huge payloads
 }
 
 /**
- * Returns a recursive directory tree.
- * Respects exclude patterns (glob style, relative to root).
+ * Returns a recursive directory tree. Skips DEFAULT_EXCLUDE_DIRS (node_modules,
+ * .git, …) and honors maxDepth/maxEntries so a call on a real repo root can't
+ * blow up the response. Respects extra exclude patterns (glob, relative to root).
  */
 export async function getDirectoryTree(
   dirPath: string,
-  excludePatterns: string[] = []
+  options: DirectoryTreeOptions = {}
 ): Promise<TreeEntry> {
-  async function walk(currentPath: string, basePath: string): Promise<TreeEntry> {
-    const name = path.basename(currentPath);
-    const relative = path.relative(basePath, currentPath);
+  const excludePatterns = options.excludePatterns || [];
+  const maxDepth = options.maxDepth ?? 8;
+  const maxEntries = options.maxEntries ?? 5000;
+  let count = 0;
 
-    if (relative && excludePatterns.some((pat) => minimatch(relative, pat))) {
-      return { name, type: 'directory', children: [] };
+  async function walk(currentPath: string, basePath: string, depth: number): Promise<TreeEntry> {
+    const name = path.basename(currentPath);
+
+    if (depth >= maxDepth) {
+      return { name, type: 'directory', truncated: true };
     }
 
     const entries = await fs.readdir(currentPath, { withFileTypes: true });
     const children: TreeEntry[] = [];
+    let cut = false;
 
     for (const entry of entries) {
+      if (entry.isDirectory() && DEFAULT_EXCLUDE_DIRS.has(entry.name)) {
+        continue;
+      }
+
       const full = path.join(currentPath, entry.name);
       const rel = path.relative(basePath, full);
 
@@ -457,21 +577,31 @@ export async function getDirectoryTree(
         continue;
       }
 
+      if (count >= maxEntries) {
+        cut = true;
+        break;
+      }
+      count++;
+
+      // Symlinks are reported as files (isDirectory() is false for the link
+      // itself), so the walk never follows them — no symlink-cycle risk.
       if (entry.isDirectory()) {
-        children.push(await walk(full, basePath));
+        children.push(await walk(full, basePath, depth + 1));
       } else {
         children.push({ name: entry.name, type: 'file' });
       }
     }
 
-    return {
+    const node: TreeEntry = {
       name,
       type: 'directory',
       children: children.length > 0 ? children : undefined,
     };
+    if (cut) node.truncated = true;
+    return node;
   }
 
-  return walk(dirPath, dirPath);
+  return walk(dirPath, dirPath, 0);
 }
 
 /**

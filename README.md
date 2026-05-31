@@ -92,14 +92,16 @@ tool these bypass the first-token allowlist, but `blockedPatterns` + `requireApp
 `project_info`, `deps_outdated`, `dev_status`, `start_dev_session`
 
 **Files**
-`read_text_file`, `read_multiple_files`, `write_file`, `edit_file`, `search_files`, `find_files`,
-`list_directory`, `directory_tree`, `create_directory`, `move_file`, `get_file_info`,
+`read_text_file`, `read_multiple_files`, `write_file`, `edit_file`, `apply_patch`, `search_files`,
+`find_files`, `list_directory`, `directory_tree`, `create_directory`, `move_file`, `get_file_info`,
 `read_json`, `write_json`
 — `read_text_file` supports `head`/`tail`, an `offset`/`limit` line window and `lineNumbers`;
-`edit_file` does unified-diff edits with dry-run and **rejects ambiguous (non-unique) `oldText`**
-unless `replaceAll` is set; `search_files` uses **ripgrep** when available (regex, `ignoreCase`,
-`contextLines`, `.gitignore`-aware) and falls back to a literal substring search; recursive search
-skips `node_modules`/`.git`/`dist`/`build`/`.next`/`coverage` by default.
+`edit_file` does targeted replacements with dry-run and **rejects ambiguous (non-unique) `oldText`**
+unless `replaceAll` is set; `apply_patch` applies a git-style unified diff across multiple files
+**atomically** (incl. create/delete, with `dryRun`); `search_files` uses **ripgrep** when available
+(regex, `ignoreCase`, `contextLines`, `.gitignore`-aware) and falls back to a literal substring
+search; `directory_tree` is bounded (`maxDepth`/`maxEntries`); recursive operations skip
+`node_modules`/`.git`/`dist`/`build`/`.next`/`coverage` by default.
 
 **Git**
 `git_status`, `git_diff`, `git_log`, `git_show`, `git_commit`, `git_create_branch`, `git_push`

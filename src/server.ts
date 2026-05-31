@@ -19,6 +19,7 @@ import {
   readTextFile,
   writeFileContent,
   applyEdits,
+  applyUnifiedPatch,
   codeSearch,
   listDirectory,
   getDirectoryTree,
@@ -793,6 +794,31 @@ registerTool(
   }
 );
 
+const ApplyPatchSchema = z.object({
+  patch: z.string().describe("A unified diff (git-style), may span multiple files including creations (/dev/null) and deletions"),
+  cwd: z.string().optional().describe("Base directory the patch paths are relative to (defaults to project root)"),
+  dryRun: z.boolean().optional().default(false).describe("If true, report what would change without writing"),
+});
+
+registerTool(
+  "apply_patch",
+  "Apply a unified (git-style) diff across one or more files atomically — nothing is written unless every file applies cleanly. Supports creations and deletions. Use dryRun first to verify.",
+  ApplyPatchSchema,
+  async (args: any) => {
+    logger.info(`Tool called: apply_patch (dryRun=${args.dryRun})`);
+    try {
+      const results = await applyUnifiedPatch(args.patch, { cwd: args.cwd ?? ROOT, dryRun: args.dryRun });
+      const ok = results.every((r) => r.status !== "failed" && r.status !== "skipped");
+      return {
+        content: [{ type: "text", text: JSON.stringify({ ok, dryRun: !!args.dryRun, results }, null, 2) }],
+        ...(ok ? {} : { isError: true }),
+      };
+    } catch (err: any) {
+      return toolError(err?.message || "Failed to apply patch", "execution") as any;
+    }
+  }
+);
+
 const SearchFilesSchema = z.object({
   path: z.string().describe("Root directory to search in"),
   pattern: z.string().describe("Pattern to search for inside files (literal by default, regex if regex=true)"),
@@ -868,16 +894,22 @@ registerTool(
 const DirectoryTreeSchema = z.object({
   path: z.string().describe("Root directory for the tree"),
   excludePatterns: z.array(z.string()).optional().default([]).describe("Glob patterns to exclude (e.g. node_modules/**, .git/**)"),
+  maxDepth: z.number().int().positive().optional().describe("Maximum recursion depth (default 8)"),
+  maxEntries: z.number().int().positive().optional().describe("Maximum total entries before truncating (default 5000)"),
 });
 
 registerTool(
   "directory_tree",
-  "Returns a recursive directory tree as structured JSON. Excellent for understanding project layout.",
+  "Returns a recursive directory tree as structured JSON. Skips node_modules/.git/dist/build/.next/coverage and is bounded by maxDepth/maxEntries so it stays small on real repos. Truncated branches are flagged with truncated:true.",
   DirectoryTreeSchema,
   async (args: any) => {
     logger.info(`Tool called: directory_tree -> ${args.path}`);
     try {
-      const tree = await getDirectoryTree(args.path, args.excludePatterns);
+      const tree = await getDirectoryTree(args.path, {
+        excludePatterns: args.excludePatterns,
+        maxDepth: args.maxDepth,
+        maxEntries: args.maxEntries,
+      });
       return {
         content: [{ type: "text", text: JSON.stringify(tree, null, 2) }],
       };
