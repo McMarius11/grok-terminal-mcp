@@ -75,11 +75,11 @@ export async function executeCommand(
     return {
       stdout: err.stdout || "",
       stderr: err.stderr || err.message || "",
-      exitCode: isAbort ? 130 : (err.code ?? 1),   // 130 is conventional for SIGINT / cancelled
+      exitCode: isAbort ? 130 : (typeof err.code === "number" ? err.code : 1),   // 130 is conventional for SIGINT / cancelled
       durationMs: Date.now() - start,
       command: resolvedCommand,
       cancelled: isAbort,
-    } as any;  // extend interface temporarily
+    };
   }
 }
 
@@ -108,8 +108,10 @@ export function startBackgroundProcess(
 
 // ============================================
 // Output normalization for MCP responses (Item 2)
-// Smart truncation: head + tail with newline snapping, UTF-8 friendly in practice,
-// always reports totals and a clear truncation marker + tip-ready flag.
+// Smart truncation: head + tail with newline snapping, always reports totals and a
+// clear truncation marker + tip-ready flag.
+// NOTE: the "maxBytes" budget is measured in JS string length (UTF-16 code units),
+// which is an approximation of bytes — close enough for an output-size guardrail.
 // ============================================
 
 export interface TruncatedOutput {
@@ -189,6 +191,6 @@ export function normalizeForMcp(
       stdout: out.originalLength,
       stderr: err.originalLength,
     },
-    cancelled: (result as any).cancelled || false,
+    cancelled: result.cancelled || false,
   };
 }
