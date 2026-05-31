@@ -19,6 +19,7 @@ import {
   readTextFile,
   writeFileContent,
   applyEdits,
+  applyUnifiedPatch,
   codeSearch,
   listDirectory,
   getDirectoryTree,
@@ -789,6 +790,31 @@ registerTool(
       };
     } catch (err: any) {
       return toolError(err?.message || "Failed to edit file", "execution") as any;
+    }
+  }
+);
+
+const ApplyPatchSchema = z.object({
+  patch: z.string().describe("A unified diff (git-style), may span multiple files including creations (/dev/null) and deletions"),
+  cwd: z.string().optional().describe("Base directory the patch paths are relative to (defaults to project root)"),
+  dryRun: z.boolean().optional().default(false).describe("If true, report what would change without writing"),
+});
+
+registerTool(
+  "apply_patch",
+  "Apply a unified (git-style) diff across one or more files atomically — nothing is written unless every file applies cleanly. Supports creations and deletions. Use dryRun first to verify.",
+  ApplyPatchSchema,
+  async (args: any) => {
+    logger.info(`Tool called: apply_patch (dryRun=${args.dryRun})`);
+    try {
+      const results = await applyUnifiedPatch(args.patch, { cwd: args.cwd ?? ROOT, dryRun: args.dryRun });
+      const ok = results.every((r) => r.status !== "failed" && r.status !== "skipped");
+      return {
+        content: [{ type: "text", text: JSON.stringify({ ok, dryRun: !!args.dryRun, results }, null, 2) }],
+        ...(ok ? {} : { isError: true }),
+      };
+    } catch (err: any) {
+      return toolError(err?.message || "Failed to apply patch", "execution") as any;
     }
   }
 );
