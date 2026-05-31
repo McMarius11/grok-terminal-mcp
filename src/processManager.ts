@@ -18,9 +18,26 @@ interface ManagedProcess {
 
 class ProcessManager {
   private processes = new Map<string, ManagedProcess>();
-  private readonly MAX_BUFFER = 5 * 1024 * 1024; // 5 MB
+  private readonly MAX_BUFFER = 5 * 1024 * 1024; // 5 MB per stream
+  private readonly MAX_PROCESSES = 50;            // cap on concurrently tracked processes
+
+  constructor() {
+    // Periodically drop finished processes so the map can't grow unbounded.
+    // unref() so this timer never keeps the event loop (and thus the server) alive.
+    const timer = setInterval(() => this.cleanup(), 60_000);
+    if (typeof timer.unref === "function") timer.unref();
+  }
 
   start(command: string, options: { cwd?: string } = {}): string {
+    // Reclaim finished slots first, then enforce the cap on still-running ones.
+    this.cleanup();
+    const running = Array.from(this.processes.values()).filter((p) => p.running).length;
+    if (running >= this.MAX_PROCESSES) {
+      throw new Error(
+        `Process limit reached (${this.MAX_PROCESSES} running). Kill or wait for existing processes before starting new ones.`
+      );
+    }
+
     const cwd = options.cwd || process.cwd();
     const id = randomUUID();
 
