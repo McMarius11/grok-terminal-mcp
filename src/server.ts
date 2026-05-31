@@ -18,7 +18,7 @@ import {
   readTextFile,
   writeFileContent,
   applyEdits,
-  searchFiles,
+  codeSearch,
   listDirectory,
   getDirectoryTree,
   createDirectory,
@@ -721,20 +721,41 @@ registerTool(
 
 const SearchFilesSchema = z.object({
   path: z.string().describe("Root directory to search in"),
-  pattern: z.string().describe("Text pattern to search for inside files"),
+  pattern: z.string().describe("Pattern to search for inside files (literal by default, regex if regex=true)"),
   excludePatterns: z.array(z.string()).optional().default([]).describe("Glob patterns to exclude (e.g. node_modules/**, *.log)"),
+  regex: z.boolean().optional().describe("Treat pattern as a regular expression (requires ripgrep)"),
+  ignoreCase: z.boolean().optional().describe("Case-insensitive search (requires ripgrep)"),
+  contextLines: z.number().int().nonnegative().optional().describe("Include N lines of context around each match (requires ripgrep)"),
+  maxResults: z.number().int().positive().optional().describe("Cap total results (default 500)"),
 });
 
 registerTool(
   "search_files",
-  "Recursively search for a text pattern inside files. Much more convenient than manual grep for complex searches.",
+  "Recursively search for a pattern inside files. Uses ripgrep when available (regex, case-insensitivity, context lines, .gitignore-aware) and falls back to a literal substring search otherwise.",
   SearchFilesSchema,
   async (args: any, extra?: any) => {
     logger.info(`Tool called: search_files -> ${args.path}`);
     try {
-      const results = await searchFiles(args.path, args.pattern, args.excludePatterns);
+      const { engine, results, truncated } = await codeSearch(args.path, args.pattern, {
+        regex: args.regex,
+        ignoreCase: args.ignoreCase,
+        contextLines: args.contextLines,
+        maxResults: args.maxResults,
+        excludePatterns: args.excludePatterns,
+      });
       return {
-        content: [{ type: "text", text: JSON.stringify(results, null, 2) }],
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            engine,
+            truncated,
+            count: results.length,
+            results,
+            ...(engine === "js" && (args.regex || args.ignoreCase || args.contextLines)
+              ? { note: "ripgrep not found — fell back to literal substring search; regex/ignoreCase/contextLines were ignored." }
+              : {}),
+          }, null, 2),
+        }],
       };
     } catch (err: any) {
       return toolError(err?.message || "Failed to search files", "execution") as any;

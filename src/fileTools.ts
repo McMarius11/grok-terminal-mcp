@@ -16,8 +16,12 @@
 
 import fs from "fs/promises";
 import path from "path";
+import { execFile } from "child_process";
+import { promisify } from "util";
 import { createTwoFilesPatch } from "diff";
 import { minimatch } from "minimatch";
+
+const execFileAsync = promisify(execFile);
 
 // Directories skipped by default during recursive content/name searches so that
 // search_symbols / find_references / search_files stay usable on real repos
@@ -296,6 +300,82 @@ export async function searchFiles(
 
   await walk(rootPath);
   return results;
+}
+
+export interface CodeSearchOptions {
+  regex?: boolean;          // treat pattern as a regex (default: literal)
+  ignoreCase?: boolean;
+  contextLines?: number;    // include N lines of context around matches
+  maxResults?: number;      // cap total results (default 500)
+  excludePatterns?: string[];
+}
+
+export interface CodeSearchResult extends SearchResult {
+  context?: boolean;        // true for context lines (not the match itself)
+}
+
+let _ripgrepAvailable: boolean | null = null;
+async function ripgrepAvailable(): Promise<boolean> {
+  if (_ripgrepAvailable !== null) return _ripgrepAvailable;
+  try {
+    await execFileAsync("rg", ["--version"]);
+    _ripgrepAvailable = true;
+  } catch {
+    _ripgrepAvailable = false;
+  }
+  return _ripgrepAvailable;
+}
+
+/**
+ * Searches file contents, preferring ripgrep (regex, .gitignore-aware, fast) and
+ * falling back to the built-in substring walk when rg is unavailable. Returns the
+ * engine used so callers can surface it.
+ */
+export async function codeSearch(
+  rootPath: string,
+  pattern: string,
+  options: CodeSearchOptions = {}
+): Promise<{ engine: "ripgrep" | "js"; results: CodeSearchResult[]; truncated: boolean }> {
+  const maxResults = options.maxResults ?? 500;
+
+  // The JS fallback only does literal substring matching, so it cannot honor
+  // regex/context/ignoreCase — use it only when rg is missing.
+  if (await ripgrepAvailable()) {
+    const args = ["--json", "--line-number"];
+    if (options.ignoreCase) args.push("-i");
+    if (!options.regex) args.push("-F"); // fixed-string (literal) by default
+    if (options.contextLines && options.contextLines > 0) args.push("-C", String(options.contextLines));
+    for (const ex of options.excludePatterns || []) args.push("-g", `!${ex}`);
+    args.push("--", pattern, rootPath);
+
+    try {
+      const { stdout } = await execFileAsync("rg", args, { maxBuffer: 32 * 1024 * 1024 });
+      const results: CodeSearchResult[] = [];
+      let truncated = false;
+      for (const line of stdout.split("\n")) {
+        if (!line) continue;
+        let obj: any;
+        try { obj = JSON.parse(line); } catch { continue; }
+        if (obj.type !== "match" && obj.type !== "context") continue;
+        if (results.length >= maxResults) { truncated = true; break; }
+        results.push({
+          path: obj.data?.path?.text ?? "",
+          line: obj.data?.line_number ?? 0,
+          match: (obj.data?.lines?.text ?? "").replace(/\n$/, ""),
+          ...(obj.type === "context" ? { context: true } : {}),
+        });
+      }
+      return { engine: "ripgrep", results, truncated };
+    } catch (err: any) {
+      // rg exit code 1 = no matches (not an error)
+      if (err?.code === 1) return { engine: "ripgrep", results: [], truncated: false };
+      // any other failure → fall through to the JS engine
+    }
+  }
+
+  const jsResults = await searchFiles(rootPath, pattern, options.excludePatterns || []);
+  const truncated = jsResults.length > maxResults;
+  return { engine: "js", results: jsResults.slice(0, maxResults), truncated };
 }
 
 // ============================================
