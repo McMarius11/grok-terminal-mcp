@@ -45,7 +45,10 @@ class ProcessManager {
       cwd,
       shell: true,
       stdio: ["ignore", "pipe", "pipe"],
-      detached: false,
+      // detached:true makes the child a process-group leader so we can later
+      // signal the whole tree (shell + its grandchildren, e.g. dev servers)
+      // via process.kill(-pid) instead of only killing the shell.
+      detached: true,
     });
 
     const proc: ManagedProcess = {
@@ -128,7 +131,20 @@ class ProcessManager {
     }
 
     try {
-      p.child.kill(signal as any);
+      // Kill the entire process group (negative pid). Because the child was
+      // spawned detached, its pid is the group id, so this reaches grandchildren
+      // such as the actual dev server behind the shell.
+      if (p.child.pid) {
+        try {
+          process.kill(-p.child.pid, signal as NodeJS.Signals);
+        } catch {
+          // Fallback: group kill not available (e.g. group already gone) — signal
+          // the direct child instead.
+          p.child.kill(signal as NodeJS.Signals);
+        }
+      } else {
+        p.child.kill(signal as NodeJS.Signals);
+      }
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.message };
