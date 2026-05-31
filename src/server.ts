@@ -640,6 +640,9 @@ const ReadTextFileSchema = z.object({
   path: z.string().describe("Path to the file to read"),
   head: z.number().optional().describe("Return only the first N lines"),
   tail: z.number().optional().describe("Return only the last N lines"),
+  offset: z.number().int().positive().optional().describe("1-based start line of a window to read"),
+  limit: z.number().int().positive().optional().describe("Number of lines to read starting at offset"),
+  lineNumbers: z.boolean().optional().describe("Prefix each returned line with its line number"),
 });
 
 registerTool(
@@ -649,7 +652,13 @@ registerTool(
   async (args: any, extra?: any) => {
     logger.info(`Tool called: read_text_file -> ${args.path}`);
     try {
-      const content = await readTextFile(args.path, args.head, args.tail);
+      const content = await readTextFile(args.path, {
+        head: args.head,
+        tail: args.tail,
+        offset: args.offset,
+        limit: args.limit,
+        lineNumbers: args.lineNumbers,
+      });
       return {
         content: [{ type: "text", text: content }],
       };

@@ -81,11 +81,11 @@ interface ExtendedTerminalConfig extends TerminalConfig {
 
 /**
  * Helper: Read a project memory/tracking file if it exists.
- * Fixed to match actual readTextFile(filePath, headNumber?) API which returns string directly.
+ * Uses readTextFile(filePath, { head }) which returns the string directly.
  */
 async function tryReadProjectFile(filename: string): Promise<string | null> {
   try {
-    const content = await readTextFile(filename, 200);
+    const content = await readTextFile(filename, { head: 200 });
     return content || null;
   } catch {
     return null;

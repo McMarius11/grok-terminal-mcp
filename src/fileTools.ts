@@ -187,31 +187,56 @@ export async function applyEdits(
   return `${"`".repeat(numBackticks)}diff\n${diff}${"`".repeat(numBackticks)}\n`;
 }
 
+export interface ReadOptions {
+  head?: number;        // first N lines
+  tail?: number;        // last N lines
+  offset?: number;      // 1-based start line of a window
+  limit?: number;       // number of lines from offset
+  lineNumbers?: boolean; // prefix each line with "N\t"
+}
+
 /**
- * Reads a text file with optional head/tail support
+ * Reads a text file with optional head/tail, an offset/limit line window, and
+ * optional line numbers — all of which help agents navigate large files.
  */
 export async function readTextFile(
   filePath: string,
-  head?: number,
-  tail?: number
+  options: ReadOptions = {}
 ): Promise<string> {
+  const { head, tail, offset, limit, lineNumbers } = options;
   const content = await fs.readFile(filePath, "utf-8");
 
   if (head && tail) {
     throw new Error("Cannot specify both head and tail");
   }
 
+  // No selection and no formatting → return the file verbatim (preserve bytes).
+  if (!head && !tail && offset === undefined && limit === undefined && !lineNumbers) {
+    return content;
+  }
+
   const lines = content.split(/\r?\n/);
+  let selected: string[];
+  let startLine = 1; // 1-based line number of selected[0]
 
-  if (head) {
-    return lines.slice(0, head).join("\n");
+  if (offset !== undefined || limit !== undefined) {
+    const start = Math.max(1, offset ?? 1);
+    const end = limit !== undefined ? start + limit - 1 : lines.length;
+    selected = lines.slice(start - 1, end);
+    startLine = start;
+  } else if (head) {
+    selected = lines.slice(0, head);
+  } else if (tail) {
+    selected = lines.slice(-tail);
+    startLine = Math.max(1, lines.length - tail + 1);
+  } else {
+    selected = lines;
   }
 
-  if (tail) {
-    return lines.slice(-tail).join("\n");
+  if (lineNumbers) {
+    return selected.map((line, i) => `${startLine + i}\t${line}`).join("\n");
   }
-
-  return content;
+  return selected.join("\n");
 }
 
 /**
