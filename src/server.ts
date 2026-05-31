@@ -868,16 +868,22 @@ registerTool(
 const DirectoryTreeSchema = z.object({
   path: z.string().describe("Root directory for the tree"),
   excludePatterns: z.array(z.string()).optional().default([]).describe("Glob patterns to exclude (e.g. node_modules/**, .git/**)"),
+  maxDepth: z.number().int().positive().optional().describe("Maximum recursion depth (default 8)"),
+  maxEntries: z.number().int().positive().optional().describe("Maximum total entries before truncating (default 5000)"),
 });
 
 registerTool(
   "directory_tree",
-  "Returns a recursive directory tree as structured JSON. Excellent for understanding project layout.",
+  "Returns a recursive directory tree as structured JSON. Skips node_modules/.git/dist/build/.next/coverage and is bounded by maxDepth/maxEntries so it stays small on real repos. Truncated branches are flagged with truncated:true.",
   DirectoryTreeSchema,
   async (args: any) => {
     logger.info(`Tool called: directory_tree -> ${args.path}`);
     try {
-      const tree = await getDirectoryTree(args.path, args.excludePatterns);
+      const tree = await getDirectoryTree(args.path, {
+        excludePatterns: args.excludePatterns,
+        maxDepth: args.maxDepth,
+        maxEntries: args.maxEntries,
+      });
       return {
         content: [{ type: "text", text: JSON.stringify(tree, null, 2) }],
       };

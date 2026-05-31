@@ -428,28 +428,45 @@ export interface TreeEntry {
   name: string;
   type: 'file' | 'directory';
   children?: TreeEntry[];
+  truncated?: boolean;   // set when this directory was cut off by maxDepth/maxEntries
+}
+
+export interface DirectoryTreeOptions {
+  excludePatterns?: string[];
+  maxDepth?: number;     // default 8 — guards against very deep trees
+  maxEntries?: number;   // default 5000 — guards against huge payloads
 }
 
 /**
- * Returns a recursive directory tree.
- * Respects exclude patterns (glob style, relative to root).
+ * Returns a recursive directory tree. Skips DEFAULT_EXCLUDE_DIRS (node_modules,
+ * .git, …) and honors maxDepth/maxEntries so a call on a real repo root can't
+ * blow up the response. Respects extra exclude patterns (glob, relative to root).
  */
 export async function getDirectoryTree(
   dirPath: string,
-  excludePatterns: string[] = []
+  options: DirectoryTreeOptions = {}
 ): Promise<TreeEntry> {
-  async function walk(currentPath: string, basePath: string): Promise<TreeEntry> {
-    const name = path.basename(currentPath);
-    const relative = path.relative(basePath, currentPath);
+  const excludePatterns = options.excludePatterns || [];
+  const maxDepth = options.maxDepth ?? 8;
+  const maxEntries = options.maxEntries ?? 5000;
+  let count = 0;
 
-    if (relative && excludePatterns.some((pat) => minimatch(relative, pat))) {
-      return { name, type: 'directory', children: [] };
+  async function walk(currentPath: string, basePath: string, depth: number): Promise<TreeEntry> {
+    const name = path.basename(currentPath);
+
+    if (depth >= maxDepth) {
+      return { name, type: 'directory', truncated: true };
     }
 
     const entries = await fs.readdir(currentPath, { withFileTypes: true });
     const children: TreeEntry[] = [];
+    let cut = false;
 
     for (const entry of entries) {
+      if (entry.isDirectory() && DEFAULT_EXCLUDE_DIRS.has(entry.name)) {
+        continue;
+      }
+
       const full = path.join(currentPath, entry.name);
       const rel = path.relative(basePath, full);
 
@@ -457,21 +474,31 @@ export async function getDirectoryTree(
         continue;
       }
 
+      if (count >= maxEntries) {
+        cut = true;
+        break;
+      }
+      count++;
+
+      // Symlinks are reported as files (isDirectory() is false for the link
+      // itself), so the walk never follows them — no symlink-cycle risk.
       if (entry.isDirectory()) {
-        children.push(await walk(full, basePath));
+        children.push(await walk(full, basePath, depth + 1));
       } else {
         children.push({ name: entry.name, type: 'file' });
       }
     }
 
-    return {
+    const node: TreeEntry = {
       name,
       type: 'directory',
       children: children.length > 0 ? children : undefined,
     };
+    if (cut) node.truncated = true;
+    return node;
   }
 
-  return walk(dirPath, dirPath);
+  return walk(dirPath, dirPath, 0);
 }
 
 /**
