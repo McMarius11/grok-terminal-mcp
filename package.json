@@ -26,7 +26,7 @@
     "dev": "tsx src/server.ts",
     "start": "node dist/server.js",
     "clean": "rm -rf dist",
-    "test": "node --import tsx --test tests/*.mjs",
+    "test": "node --import tsx --test --test-timeout=30000 tests/*.mjs",
     "test:watch": "node --import tsx --test --watch tests/*.mjs",
     "prepare": "npm run build",
     "prepublishOnly": "npm run build"
