@@ -61,3 +61,68 @@ describe('ProcessManager', () => {
     processManager.cleanup?.();
   });
 });
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+describe('ProcessManager - new behaviors', () => {
+  it('should pass env vars to the process', async () => {
+    const id = processManager.start(
+      'node -e "console.log(process.env.PM_TEST_VAR)"',
+      { env: { PM_TEST_VAR: 'pm-env-works' } }
+    );
+    await wait(500);
+    const out = processManager.readOutput(id);
+    assert.ok(out.stdout.includes('pm-env-works'), 'env var should reach the process');
+  });
+
+  it('should accept stdin and feed it to the process', async () => {
+    const id = processManager.start('cat', {});
+    const res = processManager.writeStdin(id, 'piped-input\n', true);
+    assert.equal(res.success, true);
+    await wait(400);
+    const out = processManager.readOutput(id);
+    assert.ok(out.stdout.includes('piped-input'), 'cat should echo stdin back');
+  });
+
+  it('writeStdin should fail for unknown session', () => {
+    const res = processManager.writeStdin('no-such-id', 'x');
+    assert.equal(res.success, false);
+    assert.ok(res.error);
+  });
+
+  it('cleanup should remove finished processes', async () => {
+    const id = processManager.start('node -e "console.log(\'done\')"', {});
+    await wait(500);
+    processManager.cleanup();
+    const stillListed = processManager.list().some((p) => p.id === id);
+    assert.equal(stillListed, false, 'finished process should be cleaned up');
+  });
+
+  it('kill should terminate the whole process tree (grandchild)', async () => {
+    // node spawns a `sleep` grandchild and prints its pid; killing the session
+    // must take the grandchild down too (process-group kill).
+    const id = processManager.start(
+      'node -e "const cp=require(\'child_process\'); const c=cp.spawn(\'sleep\',[\'30\']); console.log(c.pid);"',
+      {}
+    );
+    await wait(600);
+    const out = processManager.readOutput(id);
+    const childPid = parseInt(String(out.stdout).trim(), 10);
+    assert.ok(Number.isInteger(childPid) && childPid > 0, 'should have captured grandchild pid');
+
+    processManager.kill(id);
+    await wait(400);
+
+    let alive = true;
+    try {
+      process.kill(childPid, 0); // signal 0 = liveness probe
+    } catch {
+      alive = false;
+    }
+    assert.equal(alive, false, 'grandchild should be killed by tree-kill');
+  });
+
+  after(() => {
+    processManager.cleanup?.();
+  });
+});

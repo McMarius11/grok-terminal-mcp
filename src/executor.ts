@@ -5,7 +5,7 @@
 import { exec } from "child_process";
 import { promisify } from "util";
 import { processManager } from "./processManager.js";
-import { isCommandAllowed, resolveCommand } from "./config.js";
+import { isCommandAllowed, resolveCommand, isStrictModeViolation } from "./config.js";
 import type { TerminalConfig } from "./config.js";
 
 const execAsync = promisify(exec);
@@ -15,6 +15,7 @@ export interface ExecuteOptions {
   timeout?: number;
   maxBuffer?: number;
   signal?: AbortSignal;   // Item 1: supports cancellation from MCP handler / client
+  env?: Record<string, string>;   // extra env vars merged onto process.env
 }
 
 export interface ExecuteResult {
@@ -41,6 +42,11 @@ export async function executeCommand(
     throw new Error(check.reason);
   }
 
+  const strictViolation = isStrictModeViolation(resolvedCommand, config);
+  if (strictViolation) {
+    throw new Error(strictViolation);
+  }
+
   const cwd = options.cwd || process.cwd();
   const timeout = options.timeout ?? config.defaultTimeoutMs;
   const maxBuffer = options.maxBuffer ?? 4 * 1024 * 1024;
@@ -53,6 +59,7 @@ export async function executeCommand(
       timeout,
       maxBuffer,
       signal: options.signal,
+      env: options.env ? { ...process.env, ...options.env } : process.env,
     });
 
     return {
@@ -68,11 +75,11 @@ export async function executeCommand(
     return {
       stdout: err.stdout || "",
       stderr: err.stderr || err.message || "",
-      exitCode: isAbort ? 130 : (err.code ?? 1),   // 130 is conventional for SIGINT / cancelled
+      exitCode: isAbort ? 130 : (typeof err.code === "number" ? err.code : 1),   // 130 is conventional for SIGINT / cancelled
       durationMs: Date.now() - start,
       command: resolvedCommand,
       cancelled: isAbort,
-    } as any;  // extend interface temporarily
+    };
   }
 }
 
@@ -82,7 +89,7 @@ export async function executeCommand(
 export function startBackgroundProcess(
   rawCommand: string,
   config: TerminalConfig,
-  options: { cwd?: string } = {}
+  options: { cwd?: string; env?: Record<string, string> } = {}
 ): string {
   const resolved = resolveCommand(rawCommand, config);
   const check = isCommandAllowed(resolved, config);
@@ -91,13 +98,20 @@ export function startBackgroundProcess(
     throw new Error(check.reason);
   }
 
-  return processManager.start(resolved, { cwd: options.cwd });
+  const strictViolation = isStrictModeViolation(resolved, config);
+  if (strictViolation) {
+    throw new Error(strictViolation);
+  }
+
+  return processManager.start(resolved, { cwd: options.cwd, env: options.env });
 }
 
 // ============================================
 // Output normalization for MCP responses (Item 2)
-// Smart truncation: head + tail with newline snapping, UTF-8 friendly in practice,
-// always reports totals and a clear truncation marker + tip-ready flag.
+// Smart truncation: head + tail with newline snapping, always reports totals and a
+// clear truncation marker + tip-ready flag.
+// NOTE: the "maxBytes" budget is measured in JS string length (UTF-16 code units),
+// which is an approximation of bytes — close enough for an output-size guardrail.
 // ============================================
 
 export interface TruncatedOutput {
@@ -177,6 +191,6 @@ export function normalizeForMcp(
       stdout: out.originalLength,
       stderr: err.originalLength,
     },
-    cancelled: (result as any).cancelled || false,
+    cancelled: result.cancelled || false,
   };
 }

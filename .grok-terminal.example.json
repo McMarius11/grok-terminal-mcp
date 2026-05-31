@@ -30,6 +30,12 @@
     "poweroff"
   ],
 
+  "_security_mode_note": "shell (default) = run via shell; strict = reject shell metacharacters so commands can't be chained past allowedCommands. Use strict for a meaningfully stronger boundary.",
+  "securityMode": "shell",
+
+  "_approval_note": "Commands matching any of these substrings are blocked unless the caller passes confirm:true. A deliberate gate for destructive actions.",
+  "requireApprovalFor": [],
+
   "maxOutputBytes": 300000,
   "maxBackgroundOutputBytes": 8388608,
   "defaultTimeoutMs": 180000,

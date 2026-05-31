@@ -19,11 +19,18 @@ on:
       - '.github/workflows/ci.yml'
   workflow_dispatch:
 
+# Cancel an in-progress run when a newer commit lands on the same branch/PR,
+# so a hung run can't linger (older runs sat ~6h until GitHub's limit killed them).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # Lightweight check on direct pushes to main (faster feedback, less noise)
   build-check:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -46,6 +53,7 @@ jobs:
   build-and-test:
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     strategy:
       matrix:
@@ -71,3 +79,4 @@ jobs:
 
       - name: Run tests
         run: npm test
+        timeout-minutes: 5

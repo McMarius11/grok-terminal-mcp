@@ -2,6 +2,24 @@
 
 All notable changes to grok-terminal-mcp will be documented in this file.
 
+## [0.7.0] - 2026-05-31
+### Added
+- **Per-command environment variables** — `run_command` and `start_process` accept an optional `env` map.
+- **stdin for background processes** — new `write_process_stdin` tool to answer interactive prompts.
+- **Opt-in `securityMode: "strict"`** — rejects shell metacharacters so commands can't be chained past the allowlist (default `shell` mode unchanged).
+- **`requireApprovalFor`** — patterns whose commands are blocked unless the caller passes `confirm: true`.
+- **`get_policy` tool** — inspect the effective project-orchestration / self-editing policy.
+
+### Fixed
+- **Tree-kill** — `kill_process` now terminates the whole process group (dev servers were previously orphaned because only the shell was killed).
+- **Process leak** — finished processes are now reclaimed via a periodic cleanup + a concurrency cap.
+- **Version drift** — version is read from `package.json` at runtime (server reported `0.5.0` while the package was `0.6.0`); `--version` now prints correctly.
+- **projectOrchestration policy was never wired** — `enhanceWithOrchestrationPolicy` is now applied in `loadConfig`, so user config (memory paths, `agentSelfEditing`, guardrails) actually takes effect; the previously-dead `GUARDRAILS_BLOCK` is injected into narrow prompts.
+- Recursive file search now skips `node_modules`/`.git`/`dist`/`build`/`.next`/`coverage` by default.
+
+### Docs
+- Honest security model in `README.md` / `SECURITY.md` (allowlist is a soft guardrail, not a sandbox). Full README replacing the previous placeholder.
+
 ## [0.6.0] - 2026-05-25
 ### Added — High-Value Missing Features + Filesystem Completion
 This release focuses on closing the remaining practical gaps so grok-terminal-mcp can serve as a **near-complete single development MCP**.

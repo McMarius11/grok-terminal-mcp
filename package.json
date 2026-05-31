@@ -1,7 +1,7 @@
 {
   "name": "grok-terminal-mcp",
-  "version": "0.6.0",
-  "description": "Production-quality terminal MCP server for Grok (and other MCP clients). Built with the official SDK. Excellent long-running process support, smart general-purpose helpers, project shortcuts, and strong configurable security. Works with any project.",
+  "version": "0.7.0",
+  "description": "Production-quality terminal MCP server for Grok (and other MCP clients). Built with the official SDK. Excellent long-running process support (stdin, env, tree-kill), smart general-purpose helpers, project shortcuts, and configurable security guardrails (opt-in strict mode + approval gate). Works with any project.",
   "type": "module",
   "main": "dist/server.js",
   "types": "dist/server.d.ts",
@@ -26,7 +26,7 @@
     "dev": "tsx src/server.ts",
     "start": "node dist/server.js",
     "clean": "rm -rf dist",
-    "test": "node --import tsx --test tests/*.mjs",
+    "test": "node --import tsx --test --test-timeout=30000 tests/*.mjs",
     "test:watch": "node --import tsx --test --watch tests/*.mjs",
     "prepare": "npm run build",
     "prepublishOnly": "npm run build"

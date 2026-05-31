@@ -8,7 +8,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { loadConfig, resolveCommand, isCommandAllowed } from "./config.js";
+import { loadConfig, resolveCommand, isCommandAllowed, getPolicySnapshot, commandNeedsApproval } from "./config.js";
+import { VERSION } from "./version.js";
 import { executeCommand, startBackgroundProcess, normalizeForMcp, type NormalizedMcpResult } from "./executor.js";
 import { processManager } from "./processManager.js";
 import { logger } from "./logger.js";
@@ -169,7 +170,7 @@ function toolError(
   };
 }
 
-logger.info(`grok-terminal-mcp v0.5.0 (SDK) starting...`);
+logger.info(`grok-terminal-mcp v${VERSION} (SDK) starting...`);
 logger.info(`Working directory: ${ROOT}`);
 logger.info(`Config loaded from: ${currentConfig._loadedFrom || "defaults only"}`);
 logger.info(`Allowed base commands: ${currentConfig.allowedCommands.length} | Shortcuts: ${Object.keys(currentConfig.projectShortcuts).length}`);
@@ -180,7 +181,7 @@ logger.info(`Allowed base commands: ${currentConfig.allowedCommands.length} | Sh
 
 const server = new McpServer({
   name: "grok-terminal-mcp",
-  version: "0.5.0",
+  version: VERSION,
 });
 
 // ============================================
@@ -193,10 +194,12 @@ server.tool(
   {
     command: z.string().describe("Command or shortcut name"),
     cwd: z.string().optional().describe("Working directory (defaults to project root)"),
-    timeout: z.number().int().positive().optional().describe("Timeout in ms (default 120000)")
+    timeout: z.number().int().positive().optional().describe("Timeout in ms (default 120000)"),
+    env: z.record(z.string()).optional().describe("Extra environment variables merged onto the server's env for this command"),
+    confirm: z.boolean().optional().describe("Set true to run a command that matches a requireApprovalFor pattern")
   },
   async (args, extra?: any) => {
-    const { command: rawCommand, cwd = ROOT, timeout = currentConfig.defaultTimeoutMs } = args;
+    const { command: rawCommand, cwd = ROOT, timeout = currentConfig.defaultTimeoutMs, env, confirm } = args;
     const signal = extra?.signal;
 
     const resolvedCommand = resolveCommand(rawCommand, currentConfig);
@@ -211,11 +214,20 @@ server.tool(
       return toolError(check.reason as string, 'blocked') as any;
     }
 
+    const approvalPattern = commandNeedsApproval(resolvedCommand, currentConfig);
+    if (approvalPattern && confirm !== true) {
+      logger.security(`APPROVAL REQUIRED: ${resolvedCommand} (matched "${approvalPattern}")`);
+      return toolError(
+        `Command matches requireApprovalFor pattern "${approvalPattern}". Re-run with confirm:true to proceed.`,
+        'blocked'
+      ) as any;
+    }
+
     logger.info(`EXEC → ${resolvedCommand}`);
     logger.debug(`  cwd: ${cwd} | timeout: ${timeout}ms`);
 
     try {
-      const result = await executeCommand(rawCommand, currentConfig, { cwd, timeout, signal });
+      const result = await executeCommand(rawCommand, currentConfig, { cwd, timeout, signal, env });
       const n = normalizeForMcp(result, currentConfig.maxOutputBytes);
 
       return {
@@ -254,10 +266,21 @@ server.tool(
   {
     command: z.string(),
     cwd: z.string().optional(),
+    env: z.record(z.string()).optional().describe("Extra environment variables merged onto the server's env for this process"),
+    confirm: z.boolean().optional().describe("Set true to start a process whose command matches a requireApprovalFor pattern"),
   },
   async (args) => {
     try {
-      const sessionId = startBackgroundProcess(args.command, currentConfig, { cwd: args.cwd });
+      const resolvedCommand = resolveCommand(args.command, currentConfig);
+      const approvalPattern = commandNeedsApproval(resolvedCommand, currentConfig);
+      if (approvalPattern && args.confirm !== true) {
+        logger.security(`APPROVAL REQUIRED (start_process): ${resolvedCommand} (matched "${approvalPattern}")`);
+        return toolError(
+          `Command matches requireApprovalFor pattern "${approvalPattern}". Re-run with confirm:true to proceed.`,
+          'blocked'
+        ) as any;
+      }
+      const sessionId = startBackgroundProcess(args.command, currentConfig, { cwd: args.cwd, env: args.env });
       logger.info(`START_PROCESS started (via executor)`);
       return {
         content: [{ type: "text", text: JSON.stringify({ sessionId }) }],
@@ -312,6 +335,20 @@ server.tool(
 );
 
 server.tool(
+  "write_process_stdin",
+  "Send input to a running background process's stdin (e.g. answer an interactive prompt). Set eof=true to close stdin afterwards.",
+  {
+    sessionId: z.string(),
+    data: z.string().describe("Text to write to stdin. Include a trailing newline if the program expects one."),
+    eof: z.boolean().optional().default(false).describe("Close stdin after writing (sends EOF)."),
+  },
+  async (args) => {
+    const result = processManager.writeStdin(args.sessionId, args.data, args.eof);
+    return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  }
+);
+
+server.tool(
   "get_config",
   "Inspect the currently loaded configuration (allowed commands, shortcuts, limits).",
   {},
@@ -325,6 +362,8 @@ server.tool(
           blockedPatterns: currentConfig.blockedPatterns,
           projectShortcuts: currentConfig.projectShortcuts,
           maxOutputBytes: currentConfig.maxOutputBytes,
+          securityMode: currentConfig.securityMode,
+          requireApprovalFor: currentConfig.requireApprovalFor,
         }, null, 2),
       }],
     };
@@ -1448,7 +1487,18 @@ server.tool(
   }
 );
 
-registerProjectOrchestrationTools(server, currentConfig);
+server.tool(
+  "get_policy",
+  "Inspect the effective project-orchestration / agent self-editing policy (enabled state, allowed files, edit limits). Useful before any self-editing or narrow-agent work.",
+  {},
+  async () => {
+    return {
+      content: [{ type: "text", text: JSON.stringify(getPolicySnapshot(currentConfig), null, 2) }],
+    };
+  }
+);
+
+registerProjectOrchestrationTools(server, currentConfig, ROOT);
 
 // ============================================
 // Bun + Blockbench dev workflow tools (the reason this fork/extension exists)

@@ -18,17 +18,38 @@ interface ManagedProcess {
 
 class ProcessManager {
   private processes = new Map<string, ManagedProcess>();
-  private readonly MAX_BUFFER = 5 * 1024 * 1024; // 5 MB
+  private readonly MAX_BUFFER = 5 * 1024 * 1024; // 5 MB per stream
+  private readonly MAX_PROCESSES = 50;            // cap on concurrently tracked processes
 
-  start(command: string, options: { cwd?: string } = {}): string {
+  constructor() {
+    // Periodically drop finished processes so the map can't grow unbounded.
+    // unref() so this timer never keeps the event loop (and thus the server) alive.
+    const timer = setInterval(() => this.cleanup(), 60_000);
+    if (typeof timer.unref === "function") timer.unref();
+  }
+
+  start(command: string, options: { cwd?: string; env?: Record<string, string> } = {}): string {
+    // Reclaim finished slots first, then enforce the cap on still-running ones.
+    this.cleanup();
+    const running = Array.from(this.processes.values()).filter((p) => p.running).length;
+    if (running >= this.MAX_PROCESSES) {
+      throw new Error(
+        `Process limit reached (${this.MAX_PROCESSES} running). Kill or wait for existing processes before starting new ones.`
+      );
+    }
+
     const cwd = options.cwd || process.cwd();
     const id = randomUUID();
 
     const child = spawn(command, [], {
       cwd,
       shell: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: false,
+      stdio: ["pipe", "pipe", "pipe"],
+      // detached:true makes the child a process-group leader so we can later
+      // signal the whole tree (shell + its grandchildren, e.g. dev servers)
+      // via process.kill(-pid) instead of only killing the shell.
+      detached: true,
+      env: options.env ? { ...process.env, ...options.env } : process.env,
     });
 
     const proc: ManagedProcess = {
@@ -104,6 +125,30 @@ class ProcessManager {
     };
   }
 
+  /**
+   * Write data to a running process's stdin (e.g. to answer an interactive prompt).
+   * If eof is true, the stream is closed afterwards (sends EOF).
+   */
+  writeStdin(id: string, data: string, eof: boolean = false) {
+    const p = this.processes.get(id);
+    if (!p) {
+      return { success: false, error: "Process not found" };
+    }
+    if (!p.running) {
+      return { success: false, error: "Process is not running" };
+    }
+    if (!p.child.stdin || p.child.stdin.destroyed) {
+      return { success: false, error: "Process stdin is not writable" };
+    }
+    try {
+      p.child.stdin.write(data);
+      if (eof) p.child.stdin.end();
+      return { success: true, eof };
+    } catch (err: any) {
+      return { success: false, error: err.message };
+    }
+  }
+
   kill(id: string, signal: string = "SIGTERM") {
     const p = this.processes.get(id);
     if (!p || !p.running) {
@@ -111,7 +156,20 @@ class ProcessManager {
     }
 
     try {
-      p.child.kill(signal as any);
+      // Kill the entire process group (negative pid). Because the child was
+      // spawned detached, its pid is the group id, so this reaches grandchildren
+      // such as the actual dev server behind the shell.
+      if (p.child.pid) {
+        try {
+          process.kill(-p.child.pid, signal as NodeJS.Signals);
+        } catch {
+          // Fallback: group kill not available (e.g. group already gone) — signal
+          // the direct child instead.
+          p.child.kill(signal as NodeJS.Signals);
+        }
+      } else {
+        p.child.kill(signal as NodeJS.Signals);
+      }
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.message };
