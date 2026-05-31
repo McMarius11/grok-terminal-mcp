@@ -2,6 +2,7 @@
 // Keeps the CLI surface minimal but useful.
 
 import { cac } from 'cac';
+import { VERSION } from './version.js';
 
 export interface CliOptions {
   config?: string;
@@ -19,7 +20,7 @@ export function parseCliArgs(argv: string[] = process.argv): CliOptions {
     .option('--debug', 'Enable debug logging (very verbose)')
     .option('--root <dir>', 'Override the project root directory (affects security jail and default config search)')
     .help()
-    .version();
+    .version(VERSION);
 
   const parsed = cli.parse(argv, { run: false });
 

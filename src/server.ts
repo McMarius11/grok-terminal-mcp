@@ -9,6 +9,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 
 import { loadConfig, resolveCommand, isCommandAllowed } from "./config.js";
+import { VERSION } from "./version.js";
 import { executeCommand, startBackgroundProcess, normalizeForMcp, type NormalizedMcpResult } from "./executor.js";
 import { processManager } from "./processManager.js";
 import { logger } from "./logger.js";
@@ -169,7 +170,7 @@ function toolError(
   };
 }
 
-logger.info(`grok-terminal-mcp v0.5.0 (SDK) starting...`);
+logger.info(`grok-terminal-mcp v${VERSION} (SDK) starting...`);
 logger.info(`Working directory: ${ROOT}`);
 logger.info(`Config loaded from: ${currentConfig._loadedFrom || "defaults only"}`);
 logger.info(`Allowed base commands: ${currentConfig.allowedCommands.length} | Shortcuts: ${Object.keys(currentConfig.projectShortcuts).length}`);
@@ -180,7 +181,7 @@ logger.info(`Allowed base commands: ${currentConfig.allowedCommands.length} | Sh
 
 const server = new McpServer({
   name: "grok-terminal-mcp",
-  version: "0.5.0",
+  version: VERSION,
 });
 
 // ============================================
