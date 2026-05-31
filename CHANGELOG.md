@@ -2,6 +2,13 @@
 
 All notable changes to grok-terminal-mcp will be documented in this file.
 
+## [0.9.0] - 2026-05-31
+### Added
+- **`apply_patch`** — apply a git-style unified diff across one or more files (incl. create/delete) **atomically**: nothing is written unless every file applies cleanly. `dryRun` reports the plan.
+
+### Changed
+- **`directory_tree` is now bounded** — skips `node_modules`/`.git`/`dist`/`build`/`.next`/`coverage` and is capped by `maxDepth` (8) and `maxEntries` (5000); truncated branches are flagged with `truncated:true`. Previously it could return an entire repo (incl. node_modules) as one huge payload.
+
 ## [0.8.0] - 2026-05-31
 ### Added
 - **Persistent shell sessions** — `shell_start`, `shell_run`, `shell_list`, `shell_close`. State (cwd, env, activated venvs) persists across `shell_run` calls — the big missing piece for real build workflows. Exit code + completion detected via a per-run marker; runs serialized per session.

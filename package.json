@@ -1,6 +1,6 @@
 {
   "name": "grok-terminal-mcp",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Production-quality terminal MCP server for Grok (and other MCP clients). Built with the official SDK. Excellent long-running process support (stdin, env, tree-kill), smart general-purpose helpers, project shortcuts, and configurable security guardrails (opt-in strict mode + approval gate). Works with any project.",
   "type": "module",
   "main": "dist/server.js",
