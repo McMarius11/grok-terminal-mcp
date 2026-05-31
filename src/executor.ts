@@ -15,6 +15,7 @@ export interface ExecuteOptions {
   timeout?: number;
   maxBuffer?: number;
   signal?: AbortSignal;   // Item 1: supports cancellation from MCP handler / client
+  env?: Record<string, string>;   // extra env vars merged onto process.env
 }
 
 export interface ExecuteResult {
@@ -53,6 +54,7 @@ export async function executeCommand(
       timeout,
       maxBuffer,
       signal: options.signal,
+      env: options.env ? { ...process.env, ...options.env } : process.env,
     });
 
     return {
@@ -82,7 +84,7 @@ export async function executeCommand(
 export function startBackgroundProcess(
   rawCommand: string,
   config: TerminalConfig,
-  options: { cwd?: string } = {}
+  options: { cwd?: string; env?: Record<string, string> } = {}
 ): string {
   const resolved = resolveCommand(rawCommand, config);
   const check = isCommandAllowed(resolved, config);
@@ -91,7 +93,7 @@ export function startBackgroundProcess(
     throw new Error(check.reason);
   }
 
-  return processManager.start(resolved, { cwd: options.cwd });
+  return processManager.start(resolved, { cwd: options.cwd, env: options.env });
 }
 
 // ============================================

@@ -28,7 +28,7 @@ class ProcessManager {
     if (typeof timer.unref === "function") timer.unref();
   }
 
-  start(command: string, options: { cwd?: string } = {}): string {
+  start(command: string, options: { cwd?: string; env?: Record<string, string> } = {}): string {
     // Reclaim finished slots first, then enforce the cap on still-running ones.
     this.cleanup();
     const running = Array.from(this.processes.values()).filter((p) => p.running).length;
@@ -49,6 +49,7 @@ class ProcessManager {
       // signal the whole tree (shell + its grandchildren, e.g. dev servers)
       // via process.kill(-pid) instead of only killing the shell.
       detached: true,
+      env: options.env ? { ...process.env, ...options.env } : process.env,
     });
 
     const proc: ManagedProcess = {

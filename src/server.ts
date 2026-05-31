@@ -194,10 +194,11 @@ server.tool(
   {
     command: z.string().describe("Command or shortcut name"),
     cwd: z.string().optional().describe("Working directory (defaults to project root)"),
-    timeout: z.number().int().positive().optional().describe("Timeout in ms (default 120000)")
+    timeout: z.number().int().positive().optional().describe("Timeout in ms (default 120000)"),
+    env: z.record(z.string()).optional().describe("Extra environment variables merged onto the server's env for this command")
   },
   async (args, extra?: any) => {
-    const { command: rawCommand, cwd = ROOT, timeout = currentConfig.defaultTimeoutMs } = args;
+    const { command: rawCommand, cwd = ROOT, timeout = currentConfig.defaultTimeoutMs, env } = args;
     const signal = extra?.signal;
 
     const resolvedCommand = resolveCommand(rawCommand, currentConfig);
@@ -216,7 +217,7 @@ server.tool(
     logger.debug(`  cwd: ${cwd} | timeout: ${timeout}ms`);
 
     try {
-      const result = await executeCommand(rawCommand, currentConfig, { cwd, timeout, signal });
+      const result = await executeCommand(rawCommand, currentConfig, { cwd, timeout, signal, env });
       const n = normalizeForMcp(result, currentConfig.maxOutputBytes);
 
       return {
@@ -255,10 +256,11 @@ server.tool(
   {
     command: z.string(),
     cwd: z.string().optional(),
+    env: z.record(z.string()).optional().describe("Extra environment variables merged onto the server's env for this process"),
   },
   async (args) => {
     try {
-      const sessionId = startBackgroundProcess(args.command, currentConfig, { cwd: args.cwd });
+      const sessionId = startBackgroundProcess(args.command, currentConfig, { cwd: args.cwd, env: args.env });
       logger.info(`START_PROCESS started (via executor)`);
       return {
         content: [{ type: "text", text: JSON.stringify({ sessionId }) }],
