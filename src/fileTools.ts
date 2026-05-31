@@ -493,7 +493,17 @@ export async function moveFile(source: string, destination: string): Promise<voi
     throw new Error("Source and destination are the same");
   }
 
-  await fs.rename(source, destination);
+  try {
+    await fs.rename(source, destination);
+  } catch (err: any) {
+    // rename fails across filesystems/mounts (EXDEV) — fall back to copy + remove.
+    if (err?.code === "EXDEV") {
+      await fs.cp(source, destination, { recursive: true });
+      await fs.rm(source, { recursive: true, force: true });
+    } else {
+      throw err;
+    }
+  }
 }
 
 export interface FileInfo {
