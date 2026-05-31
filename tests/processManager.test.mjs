@@ -98,6 +98,17 @@ describe('ProcessManager - new behaviors', () => {
     assert.equal(stillListed, false, 'finished process should be cleaned up');
   });
 
+  it('killAll should terminate all running processes', async () => {
+    const a = processManager.start('node -e "setInterval(()=>{},1000)"', {});
+    const b = processManager.start('node -e "setInterval(()=>{},1000)"', {});
+    await wait(300);
+    const { killed } = processManager.killAll();
+    assert.ok(killed >= 2, 'should report killing at least the two started');
+    await wait(200);
+    const list = processManager.list();
+    assert.ok(!list.some((p) => (p.id === a || p.id === b) && p.running), 'no started process should still be running');
+  });
+
   it('kill should terminate the whole process tree (grandchild)', async () => {
     // node spawns a `sleep` grandchild and prints its pid; killing the session
     // must take the grandchild down too (process-group kill).

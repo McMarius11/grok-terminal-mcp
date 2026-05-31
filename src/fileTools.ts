@@ -16,8 +16,12 @@
 
 import fs from "fs/promises";
 import path from "path";
+import { execFile } from "child_process";
+import { promisify } from "util";
 import { createTwoFilesPatch } from "diff";
 import { minimatch } from "minimatch";
+
+const execFileAsync = promisify(execFile);
 
 // Directories skipped by default during recursive content/name searches so that
 // search_symbols / find_references / search_files stay usable on real repos
@@ -30,6 +34,20 @@ const DEFAULT_EXCLUDE_DIRS = new Set([
 export interface FileEdit {
   oldText: string;
   newText: string;
+  /** Replace every occurrence instead of requiring oldText to be unique. */
+  replaceAll?: boolean;
+}
+
+/** Counts non-overlapping occurrences of needle in haystack. */
+function countOccurrences(haystack: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let idx = haystack.indexOf(needle);
+  while (idx !== -1) {
+    count++;
+    idx = haystack.indexOf(needle, idx + needle.length);
+  }
+  return count;
 }
 
 export interface SearchResult {
@@ -90,48 +108,60 @@ export async function applyEdits(
 
     const normalizedOld = normalizeLineEndings(edit.oldText);
     const normalizedNew = normalizeLineEndings(edit.newText);
+    const replaceAll = edit.replaceAll === true;
 
     if (modifiedContent.includes(normalizedOld)) {
-      modifiedContent = modifiedContent.replace(normalizedOld, normalizedNew);
+      const occurrences = countOccurrences(modifiedContent, normalizedOld);
+      if (occurrences > 1 && !replaceAll) {
+        throw new Error(
+          `Edit text is not unique — found ${occurrences} occurrences. Add surrounding context to make it unique, or set replaceAll:true.\n\n${edit.oldText}`
+        );
+      }
+      modifiedContent = replaceAll
+        ? modifiedContent.split(normalizedOld).join(normalizedNew)
+        : modifiedContent.replace(normalizedOld, normalizedNew);
       continue;
     }
 
-    // Try flexible line-by-line matching (ignore some whitespace differences)
+    // Try flexible line-by-line matching (ignore some whitespace differences).
+    // Collect ALL matching windows first so we can reject ambiguous edits instead
+    // of silently changing the first one.
     const oldLines = normalizedOld.split("\n");
     const contentLines = modifiedContent.split("\n");
-    let matchFound = false;
+    const matchStarts: number[] = [];
 
     for (let i = 0; i <= contentLines.length - oldLines.length; i++) {
       const potentialMatch = contentLines.slice(i, i + oldLines.length);
-
-      const isMatch = oldLines.every((oldLine, j) => {
-        const contentLine = potentialMatch[j];
-        return oldLine.trim() === contentLine.trim();
-      });
-
-      if (isMatch) {
-        const originalIndent = contentLines[i].match(/^\s*/)?.[0] || "";
-        const newLines = normalizedNew.split("\n").map((line, j) => {
-          if (j === 0) return originalIndent + line.trimStart();
-          const oldIndent = oldLines[j]?.match(/^\s*/)?.[0] || "";
-          const newIndent = line.match(/^\s*/)?.[0] || "";
-          if (oldIndent && newIndent) {
-            const relativeIndent = newIndent.length - oldIndent.length;
-            return originalIndent + " ".repeat(Math.max(0, relativeIndent)) + line.trimStart();
-          }
-          return line;
-        });
-
-        contentLines.splice(i, oldLines.length, ...newLines);
-        modifiedContent = contentLines.join("\n");
-        matchFound = true;
-        break;
-      }
+      const isMatch = oldLines.every((oldLine, j) => oldLine.trim() === potentialMatch[j].trim());
+      if (isMatch) matchStarts.push(i);
     }
 
-    if (!matchFound) {
+    if (matchStarts.length === 0) {
       throw new Error(`Could not find exact match for edit:\n${edit.oldText}`);
     }
+    if (matchStarts.length > 1 && !replaceAll) {
+      throw new Error(
+        `Edit text is not unique — matched ${matchStarts.length} locations (whitespace-insensitive). Add surrounding context to make it unique, or set replaceAll:true.\n\n${edit.oldText}`
+      );
+    }
+
+    // Apply from the bottom up so earlier indices stay valid when replaceAll edits
+    // multiple windows.
+    for (const i of [...matchStarts].reverse()) {
+      const originalIndent = contentLines[i].match(/^\s*/)?.[0] || "";
+      const newLines = normalizedNew.split("\n").map((line, j) => {
+        if (j === 0) return originalIndent + line.trimStart();
+        const oldIndent = oldLines[j]?.match(/^\s*/)?.[0] || "";
+        const newIndent = line.match(/^\s*/)?.[0] || "";
+        if (oldIndent && newIndent) {
+          const relativeIndent = newIndent.length - oldIndent.length;
+          return originalIndent + " ".repeat(Math.max(0, relativeIndent)) + line.trimStart();
+        }
+        return line;
+      });
+      contentLines.splice(i, oldLines.length, ...newLines);
+    }
+    modifiedContent = contentLines.join("\n");
   }
 
   const diff = createUnifiedDiff(originalContent, modifiedContent, filePath);
@@ -161,31 +191,56 @@ export async function applyEdits(
   return `${"`".repeat(numBackticks)}diff\n${diff}${"`".repeat(numBackticks)}\n`;
 }
 
+export interface ReadOptions {
+  head?: number;        // first N lines
+  tail?: number;        // last N lines
+  offset?: number;      // 1-based start line of a window
+  limit?: number;       // number of lines from offset
+  lineNumbers?: boolean; // prefix each line with "N\t"
+}
+
 /**
- * Reads a text file with optional head/tail support
+ * Reads a text file with optional head/tail, an offset/limit line window, and
+ * optional line numbers — all of which help agents navigate large files.
  */
 export async function readTextFile(
   filePath: string,
-  head?: number,
-  tail?: number
+  options: ReadOptions = {}
 ): Promise<string> {
+  const { head, tail, offset, limit, lineNumbers } = options;
   const content = await fs.readFile(filePath, "utf-8");
 
   if (head && tail) {
     throw new Error("Cannot specify both head and tail");
   }
 
+  // No selection and no formatting → return the file verbatim (preserve bytes).
+  if (!head && !tail && offset === undefined && limit === undefined && !lineNumbers) {
+    return content;
+  }
+
   const lines = content.split(/\r?\n/);
+  let selected: string[];
+  let startLine = 1; // 1-based line number of selected[0]
 
-  if (head) {
-    return lines.slice(0, head).join("\n");
+  if (offset !== undefined || limit !== undefined) {
+    const start = Math.max(1, offset ?? 1);
+    const end = limit !== undefined ? start + limit - 1 : lines.length;
+    selected = lines.slice(start - 1, end);
+    startLine = start;
+  } else if (head) {
+    selected = lines.slice(0, head);
+  } else if (tail) {
+    selected = lines.slice(-tail);
+    startLine = Math.max(1, lines.length - tail + 1);
+  } else {
+    selected = lines;
   }
 
-  if (tail) {
-    return lines.slice(-tail).join("\n");
+  if (lineNumbers) {
+    return selected.map((line, i) => `${startLine + i}\t${line}`).join("\n");
   }
-
-  return content;
+  return selected.join("\n");
 }
 
 /**
@@ -245,6 +300,82 @@ export async function searchFiles(
 
   await walk(rootPath);
   return results;
+}
+
+export interface CodeSearchOptions {
+  regex?: boolean;          // treat pattern as a regex (default: literal)
+  ignoreCase?: boolean;
+  contextLines?: number;    // include N lines of context around matches
+  maxResults?: number;      // cap total results (default 500)
+  excludePatterns?: string[];
+}
+
+export interface CodeSearchResult extends SearchResult {
+  context?: boolean;        // true for context lines (not the match itself)
+}
+
+let _ripgrepAvailable: boolean | null = null;
+async function ripgrepAvailable(): Promise<boolean> {
+  if (_ripgrepAvailable !== null) return _ripgrepAvailable;
+  try {
+    await execFileAsync("rg", ["--version"]);
+    _ripgrepAvailable = true;
+  } catch {
+    _ripgrepAvailable = false;
+  }
+  return _ripgrepAvailable;
+}
+
+/**
+ * Searches file contents, preferring ripgrep (regex, .gitignore-aware, fast) and
+ * falling back to the built-in substring walk when rg is unavailable. Returns the
+ * engine used so callers can surface it.
+ */
+export async function codeSearch(
+  rootPath: string,
+  pattern: string,
+  options: CodeSearchOptions = {}
+): Promise<{ engine: "ripgrep" | "js"; results: CodeSearchResult[]; truncated: boolean }> {
+  const maxResults = options.maxResults ?? 500;
+
+  // The JS fallback only does literal substring matching, so it cannot honor
+  // regex/context/ignoreCase — use it only when rg is missing.
+  if (await ripgrepAvailable()) {
+    const args = ["--json", "--line-number"];
+    if (options.ignoreCase) args.push("-i");
+    if (!options.regex) args.push("-F"); // fixed-string (literal) by default
+    if (options.contextLines && options.contextLines > 0) args.push("-C", String(options.contextLines));
+    for (const ex of options.excludePatterns || []) args.push("-g", `!${ex}`);
+    args.push("--", pattern, rootPath);
+
+    try {
+      const { stdout } = await execFileAsync("rg", args, { maxBuffer: 32 * 1024 * 1024 });
+      const results: CodeSearchResult[] = [];
+      let truncated = false;
+      for (const line of stdout.split("\n")) {
+        if (!line) continue;
+        let obj: any;
+        try { obj = JSON.parse(line); } catch { continue; }
+        if (obj.type !== "match" && obj.type !== "context") continue;
+        if (results.length >= maxResults) { truncated = true; break; }
+        results.push({
+          path: obj.data?.path?.text ?? "",
+          line: obj.data?.line_number ?? 0,
+          match: (obj.data?.lines?.text ?? "").replace(/\n$/, ""),
+          ...(obj.type === "context" ? { context: true } : {}),
+        });
+      }
+      return { engine: "ripgrep", results, truncated };
+    } catch (err: any) {
+      // rg exit code 1 = no matches (not an error)
+      if (err?.code === 1) return { engine: "ripgrep", results: [], truncated: false };
+      // any other failure → fall through to the JS engine
+    }
+  }
+
+  const jsResults = await searchFiles(rootPath, pattern, options.excludePatterns || []);
+  const truncated = jsResults.length > maxResults;
+  return { engine: "js", results: jsResults.slice(0, maxResults), truncated };
 }
 
 // ============================================
@@ -362,7 +493,17 @@ export async function moveFile(source: string, destination: string): Promise<voi
     throw new Error("Source and destination are the same");
   }
 
-  await fs.rename(source, destination);
+  try {
+    await fs.rename(source, destination);
+  } catch (err: any) {
+    // rename fails across filesystems/mounts (EXDEV) — fall back to copy + remove.
+    if (err?.code === "EXDEV") {
+      await fs.cp(source, destination, { recursive: true });
+      await fs.rm(source, { recursive: true, force: true });
+    } else {
+      throw err;
+    }
+  }
 }
 
 export interface FileInfo {

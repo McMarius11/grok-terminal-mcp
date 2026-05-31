@@ -176,6 +176,19 @@ class ProcessManager {
     }
   }
 
+  // Terminate every still-running process. Called on server shutdown so that
+  // detached process groups (used for tree-kill) don't outlive the MCP server.
+  killAll(signal: string = "SIGTERM") {
+    let killed = 0;
+    for (const p of this.processes.values()) {
+      if (p.running) {
+        const r = this.kill(p.id, signal);
+        if (r.success) killed++;
+      }
+    }
+    return { killed };
+  }
+
   // Optional: Cleanup finished processes (can be called periodically)
   cleanup() {
     for (const [id, p] of this.processes) {
