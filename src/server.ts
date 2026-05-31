@@ -8,7 +8,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { loadConfig, resolveCommand, isCommandAllowed, getPolicySnapshot } from "./config.js";
+import { loadConfig, resolveCommand, isCommandAllowed, getPolicySnapshot, commandNeedsApproval } from "./config.js";
 import { VERSION } from "./version.js";
 import { executeCommand, startBackgroundProcess, normalizeForMcp, type NormalizedMcpResult } from "./executor.js";
 import { processManager } from "./processManager.js";
@@ -195,10 +195,11 @@ server.tool(
     command: z.string().describe("Command or shortcut name"),
     cwd: z.string().optional().describe("Working directory (defaults to project root)"),
     timeout: z.number().int().positive().optional().describe("Timeout in ms (default 120000)"),
-    env: z.record(z.string()).optional().describe("Extra environment variables merged onto the server's env for this command")
+    env: z.record(z.string()).optional().describe("Extra environment variables merged onto the server's env for this command"),
+    confirm: z.boolean().optional().describe("Set true to run a command that matches a requireApprovalFor pattern")
   },
   async (args, extra?: any) => {
-    const { command: rawCommand, cwd = ROOT, timeout = currentConfig.defaultTimeoutMs, env } = args;
+    const { command: rawCommand, cwd = ROOT, timeout = currentConfig.defaultTimeoutMs, env, confirm } = args;
     const signal = extra?.signal;
 
     const resolvedCommand = resolveCommand(rawCommand, currentConfig);
@@ -211,6 +212,15 @@ server.tool(
     if (!check.allowed) {
       logger.security(`BLOCKED: ${resolvedCommand} → ${check.reason}`);
       return toolError(check.reason as string, 'blocked') as any;
+    }
+
+    const approvalPattern = commandNeedsApproval(resolvedCommand, currentConfig);
+    if (approvalPattern && confirm !== true) {
+      logger.security(`APPROVAL REQUIRED: ${resolvedCommand} (matched "${approvalPattern}")`);
+      return toolError(
+        `Command matches requireApprovalFor pattern "${approvalPattern}". Re-run with confirm:true to proceed.`,
+        'blocked'
+      ) as any;
     }
 
     logger.info(`EXEC → ${resolvedCommand}`);
@@ -257,9 +267,19 @@ server.tool(
     command: z.string(),
     cwd: z.string().optional(),
     env: z.record(z.string()).optional().describe("Extra environment variables merged onto the server's env for this process"),
+    confirm: z.boolean().optional().describe("Set true to start a process whose command matches a requireApprovalFor pattern"),
   },
   async (args) => {
     try {
+      const resolvedCommand = resolveCommand(args.command, currentConfig);
+      const approvalPattern = commandNeedsApproval(resolvedCommand, currentConfig);
+      if (approvalPattern && args.confirm !== true) {
+        logger.security(`APPROVAL REQUIRED (start_process): ${resolvedCommand} (matched "${approvalPattern}")`);
+        return toolError(
+          `Command matches requireApprovalFor pattern "${approvalPattern}". Re-run with confirm:true to proceed.`,
+          'blocked'
+        ) as any;
+      }
       const sessionId = startBackgroundProcess(args.command, currentConfig, { cwd: args.cwd, env: args.env });
       logger.info(`START_PROCESS started (via executor)`);
       return {
@@ -342,6 +362,8 @@ server.tool(
           blockedPatterns: currentConfig.blockedPatterns,
           projectShortcuts: currentConfig.projectShortcuts,
           maxOutputBytes: currentConfig.maxOutputBytes,
+          securityMode: currentConfig.securityMode,
+          requireApprovalFor: currentConfig.requireApprovalFor,
         }, null, 2),
       }],
     };
