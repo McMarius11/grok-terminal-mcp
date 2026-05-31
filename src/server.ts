@@ -1639,6 +1639,16 @@ async function main() {
   const shutdown = async () => {
     logger.info("Shutting down...");
     try {
+      // Kill tracked background processes so detached process groups don't
+      // outlive the server.
+      const { killed } = processManager.killAll();
+      if (killed) {
+        logger.info(`Terminated ${killed} background process(es).`);
+      }
+    } catch (e) {
+      // ignore
+    }
+    try {
       await server.close();
     } catch (e) {
       // ignore
