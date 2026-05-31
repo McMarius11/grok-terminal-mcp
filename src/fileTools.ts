@@ -15,13 +15,16 @@
  */
 
 import fs from "fs/promises";
+import * as fsSync from "fs";
 import path from "path";
-import { execFile } from "child_process";
+import os from "os";
+import { exec, execFile } from "child_process";
 import { promisify } from "util";
 import { createTwoFilesPatch, applyPatch, parsePatch } from "diff";
 import { minimatch } from "minimatch";
 
 const execFileAsync = promisify(execFile);
+const execAsync = promisify(exec);
 
 // Directories skipped by default during recursive content/name searches so that
 // search_symbols / find_references / search_files stay usable on real repos
@@ -417,16 +420,61 @@ export interface CodeSearchResult extends SearchResult {
   context?: boolean;        // true for context lines (not the match itself)
 }
 
-let _ripgrepAvailable: boolean | null = null;
-async function ripgrepAvailable(): Promise<boolean> {
-  if (_ripgrepAvailable !== null) return _ripgrepAvailable;
+let _ripgrepPath: string | null | undefined = undefined;
+
+const RIPGREP_CANDIDATES: string[] = [
+  // Grok TUI vendored ripgrep (the one that comes with the Grok Build TUI)
+  path.join(os.homedir(), ".grok", "vendor", "rg-15.0.0-x86_64-unknown-linux-musl"),
+  path.join(os.homedir(), ".grok", "vendor", "rg"),
+  // Common system / user locations
+  "/usr/bin/rg",
+  "/usr/local/bin/rg",
+  path.join(os.homedir(), ".cargo", "bin", "rg"),
+  path.join(os.homedir(), ".local", "bin", "rg"),
+];
+
+export async function getRipgrepPath(): Promise<string | null> {
+  if (_ripgrepPath !== undefined) return _ripgrepPath;
+
+  // 1. Check PATH (most common case)
   try {
-    await execFileAsync("rg", ["--version"]);
-    _ripgrepAvailable = true;
-  } catch {
-    _ripgrepAvailable = false;
+    const { stdout } = await execAsync("command -v rg || which rg 2>/dev/null || echo ''", { timeout: 3000 });
+    const p = stdout.trim();
+    if (p && fsSync.existsSync(p)) {
+      _ripgrepPath = p;
+      return p;
+    }
+  } catch {}
+
+  // 2. Check known candidate locations (especially the Grok vendor binary)
+  for (const candidate of RIPGREP_CANDIDATES) {
+    if (fsSync.existsSync(candidate)) {
+      _ripgrepPath = candidate;
+      return candidate;
+    }
   }
-  return _ripgrepAvailable;
+
+  // 3. Dynamic scan of ~/.grok/vendor for any rg* binary (future-proof against version bumps)
+  try {
+    const vendorDir = path.join(os.homedir(), ".grok", "vendor");
+    const entries = await fs.readdir(vendorDir);
+    for (const entry of entries) {
+      if (entry.startsWith("rg")) {
+        const full = path.join(vendorDir, entry);
+        if (fsSync.existsSync(full)) {
+          _ripgrepPath = full;
+          return full;
+        }
+      }
+    }
+  } catch {}
+
+  _ripgrepPath = null;
+  return null;
+}
+
+async function ripgrepAvailable(): Promise<boolean> {
+  return (await getRipgrepPath()) !== null;
 }
 
 /**
@@ -443,7 +491,8 @@ export async function codeSearch(
 
   // The JS fallback only does literal substring matching, so it cannot honor
   // regex/context/ignoreCase — use it only when rg is missing.
-  if (await ripgrepAvailable()) {
+  const rgPath = await getRipgrepPath();
+  if (rgPath) {
     const args = ["--json", "--line-number"];
     if (options.ignoreCase) args.push("-i");
     if (!options.regex) args.push("-F"); // fixed-string (literal) by default
@@ -452,7 +501,7 @@ export async function codeSearch(
     args.push("--", pattern, rootPath);
 
     try {
-      const { stdout } = await execFileAsync("rg", args, { maxBuffer: 32 * 1024 * 1024 });
+      const { stdout } = await execFileAsync(rgPath, args, { maxBuffer: 32 * 1024 * 1024 });
       const results: CodeSearchResult[] = [];
       let truncated = false;
       for (const line of stdout.split("\n")) {
