@@ -57,7 +57,7 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "cac": "^7.0.0",
     "diff": "^9.0.0",
-    "minimatch": "^10.2.5",
+    "minimatch": "^10.2.6",
     "zod": "^3.23.8"
   },
   "devDependencies": {
